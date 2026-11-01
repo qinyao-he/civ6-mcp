@@ -580,18 +580,18 @@ if not bq:CanProduce(dist.Hash, true) then
 end
 local targets = CityManager.GetOperationTargets(pCity, CityOperationTypes.BUILD, {{[CityOperationTypes.PARAM_DISTRICT_TYPE] = dist.Hash}})
 if targets == nil then {_bail("ERR:NO_TARGETS|No valid placement targets found")} end
-local plotIndices = {{}}
-for k, v in pairs(targets) do
-    if type(v) == "table" then
-        for _, idx in ipairs(v) do table.insert(plotIndices, idx) end
-    end
-end
-if #plotIndices == 0 then {_bail("ERR:NO_TILES|No valid placement tiles found")} end
+-- Only PLOTS can be placed on now. BLOCKED_PLOTS still need something removed first
+-- (e.g. a bonus resource whose harvest tech is missing) and CanStartOperation rejects
+-- them; the Firaxis placement UI ignores them too (AdjacencyBonusSupport.lua:290-305).
+local plotIndices = targets[CityOperationResults.PLOTS] or {{}}
+local nBlocked = targets[CityOperationResults.BLOCKED_PLOTS] and #targets[CityOperationResults.BLOCKED_PLOTS] or 0
+if #plotIndices == 0 then {_bail_lua('"ERR:NO_TILES|No valid placement tiles found" .. (nBlocked > 0 and (" (" .. nBlocked .. " tiles blocked by a resource/feature you cannot clear yet)") or "")')} end
 local results = {{}}
 local dType = "{district_type}"
 for _, pIdx in ipairs(plotIndices) do
     local plot = Map.GetPlotByIndex(pIdx)
-    if plot and not plot:IsWater() and not plot:IsImpassable() and not plot:IsMountain() then
+    -- PLOTS are already engine-validated; filtering water here hid Harbor/Cothon tiles
+    if plot then
         local px, py = plot:GetX(), plot:GetY()
         local adj_s, adj_p, adj_g, adj_f, adj_c = 0, 0, 0, 0, 0
         local mountains, jungles, forests, districts, rivers = 0, 0, 0, 0, 0
@@ -668,6 +668,17 @@ for _, pIdx in ipairs(plotIndices) do
         elseif dType == "DISTRICT_HARBOR" then
             adj_g = sea_resources
         end
+        -- Prefer the engine's own adjacency (AdjacencyBonusSupport.lua:197-198). It knows
+        -- unique districts (Seowon, Suguba, Lavra...), pantheons and policies, which the
+        -- hardcoded formulas above do not; they remain only as a fallback.
+        local okAdj, eng = pcall(function()
+            local t = {{}}
+            for yi = 0, 5 do t[yi] = math.floor(plot:GetAdjacencyYield(me, pCity:GetID(), dist.Index, yi) or 0) end
+            return t
+        end)
+        if okAdj and eng then
+            adj_p, adj_g, adj_s, adj_c, adj_f = eng[1], eng[2], eng[3], eng[4], eng[5]
+        end
         local total = adj_s + adj_p + adj_g + adj_f + adj_c
         local terrain = ""
         local tInfo = GameInfo.Terrains[plot:GetTerrainType()]
@@ -707,12 +718,8 @@ end
 local targets = CityManager.GetOperationTargets(pCity, CityOperationTypes.BUILD,
   {{[CityOperationTypes.PARAM_BUILDING_TYPE] = brow.Hash}})
 if targets == nil then {_bail("ERR:NO_TARGETS|No valid placement targets found")} end
-local plotIndices = {{}}
-for k, v in pairs(targets) do
-  if type(v) == "table" then
-    for _, idx in ipairs(v) do table.insert(plotIndices, idx) end
-  end
-end
+-- PLOTS only; BLOCKED_PLOTS are not placeable yet (StrategicView_MapPlacement.lua:106-109)
+local plotIndices = targets[CityOperationResults.PLOTS] or {{}}
 if #plotIndices == 0 then {_bail("ERR:NO_TILES|No valid placement tiles found")} end
 local results = {{}}
 for _, pIdx in ipairs(plotIndices) do

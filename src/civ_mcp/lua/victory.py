@@ -276,6 +276,7 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
     players: list[VictoryPlayerProgress] = []
     our_tourists: dict[str, int] = {}
     their_stay: dict[str, int] = {}
+    dominant: dict[str, bool] = {}
     capitals: dict[str, bool] = {}
     rel_majority: dict[str, str] = {}
     rel_founded_names: dict[str, str] = {}
@@ -327,6 +328,7 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
             if len(p) >= 5:
                 our_tourists[p[1]] = int(p[2])
                 their_stay[p[1]] = int(p[3])
+                dominant[p[1]] = p[4] == "true"
         elif line.startswith("CAPITAL|"):
             p = line.split("|")
             if len(p) >= 3:
@@ -377,6 +379,7 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
         players=players,
         our_tourists_from=our_tourists,
         their_staycationers=their_stay,
+        culture_dominant_over=dominant,
         capitals_held=capitals,
         religion_majority=rel_majority,
         religion_founded_names=rel_founded_names,

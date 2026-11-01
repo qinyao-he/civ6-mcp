@@ -211,7 +211,14 @@ print("{SENTINEL}")
 
 
 def build_reject_great_person(individual_id: int) -> str:
-    """Pass on a Great Person (costs faith). InGame context."""
+    """Pass on a Great Person (InGame context).
+
+    Same call as GreatPeoplePopup.lua OnRejectButtonClick. Per
+    LOC_GREAT_PEOPLE_PASS_DETAILS, passing spends GetRejectCost() Great Person
+    *points* (not faith) and the spent points become a discount on that same
+    individual for other players. The global timeline does not advance: the
+    individual stays the current candidate until someone recruits them.
+    """
     return f"""
 local me = Game.GetLocalPlayer()
 local gp = Game.GetGreatPeople()
@@ -226,7 +233,7 @@ kParams[PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = {individual_id}
 UI.RequestPlayerOperation(me, PlayerOperations.REJECT_GREAT_PERSON, kParams)
 local ind = GameInfo.GreatPersonIndividuals[{individual_id}]
 local name = ind and Locale.Lookup(ind.Name) or "unknown"
-print("OK:REJECTED|" .. name .. "|faith_cost:" .. cost)
+print("OK:PASSED|" .. name .. "|spent " .. cost .. " GP points. " .. name .. " stays the current candidate (now " .. cost .. " points cheaper for rivals) and will not be offered to you again; the next candidate in this class appears only after another civ recruits " .. name .. ". Your remaining points carry over.")
 print("{SENTINEL}")
 """
 
@@ -303,6 +310,23 @@ if not can then
             end
         end
     end
+    -- The individual's own placement rules (e.g. ActionRequiresAdjacentMountain)
+    -- explain why the highlighted tiles were chosen.
+    pcall(function()
+        local ind = GameInfo.GreatPersonIndividuals[gp:GetIndividual()]
+        for _, col in ipairs({{"ActionRequiresAdjacentMountain", "ActionRequiresAdjacentOwnedTile",
+            "ActionRequiresCompletedDistrictType", "ActionRequiresOnOrAdjacentFeatureType",
+            "ActionRequiresOnOrAdjacentNaturalWonder", "ActionRequiresOwnedTile", "ActionRequiresUnownedTile",
+            "ActionRequiresNonHostileTerritory", "ActionRequiresEnemyTerritory", "ActionRequiresCityStateTerritory",
+            "ActionRequiresSuzerainTerritory", "ActionRequiresMissingBuildingType", "ActionRequiresIncompleteWonder",
+            "ActionRequiresIncompleteSpaceRaceProject", "ActionRequiresVisibleLuxury", "ActionRequiresNoMilitaryUnit",
+            "ActionRequiresGoldCost", "ActionRequiresCityGreatWorkObjectType"}}) do
+            local v = ind and ind[col]
+            if v ~= nil and v ~= false and v ~= 0 then
+                table.insert(requirements, col:gsub("^ActionRequires", "") .. (v == true and "" or ("=" .. tostring(v))))
+            end
+        end
+    end)
     local reqStr = #requirements > 0 and " Requirements: " .. table.concat(requirements, "; ") or ""
     local tilesStr = #validTiles > 0 and " Valid tiles: " .. table.concat(validTiles, "; ") or " No valid activation tiles found."
     local classStr = ""

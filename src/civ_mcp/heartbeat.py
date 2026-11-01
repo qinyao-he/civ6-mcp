@@ -7,6 +7,7 @@ can read phase and turn via SSH without process-detection hacks.
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -57,8 +58,17 @@ def write(phase: str, turn: int = 0) -> None:
             "model_id": _model_id,
             "scenario_id": _scenario_id,
         }
-        tmp = HEARTBEAT_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(HEARTBEAT_PATH)
+        # Unique temp file in the same directory: concurrent servers can't
+        # clobber each other's temp, and O_EXCL never follows a planted symlink.
+        fd, tmp = tempfile.mkstemp(
+            dir=HEARTBEAT_PATH.parent, prefix="heartbeat.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(data))
+            os.replace(tmp, HEARTBEAT_PATH)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
     except Exception:
         log.debug("Failed to write heartbeat", exc_info=True)

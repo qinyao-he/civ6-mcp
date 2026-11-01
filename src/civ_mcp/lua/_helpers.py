@@ -21,6 +21,26 @@ _ITEM_PARAM_MAP: dict[str, str] = {
 }
 
 
+def lua_str(value: str) -> str:
+    """Serialize a Python string as a quoted Lua string literal.
+
+    Use for any free-form value (save names, user text) interpolated into
+    generated Lua so quotes, backslashes and newlines stay data rather than
+    changing the chunk's syntax. Non-ASCII text passes through as UTF-8.
+    """
+    out = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\{ord(ch):03d}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def _bail(msg: str) -> str:
     """Python-side helper that expands to the Lua bail pattern.
 
@@ -56,6 +76,67 @@ def _lua_close_diplo_session() -> str:
         "LuaEvents.DiplomacyActionView_ShowIngameUI() "
         "pcall(function() Events.HideLeaderScreen() end)"
     )
+
+
+def _lua_end_own_session() -> str:
+    """Lua snippet: close a session WE opened (no NEGATIVE response), restore UI.
+
+    Firaxis closes player-initiated sessions with a bare CloseSession
+    (DiplomacyDealView.lua OnRefuseDeal "Else close the session",
+    DiplomacyActionView.lua ExitConversationMode).  AddResponse("NEGATIVE") in a
+    MAKE_DEAL session means "refuse the deal" (DiplomacyDealView.lua:622) and
+    must never follow an ACCEPTED.  Expects ``me`` and ``target`` in scope.
+    """
+    return (
+        "do local s = DiplomacyManager.FindOpenSessionID(me, target) "
+        "if s and s >= 0 then DiplomacyManager.CloseSession(s) end end "
+        "LuaEvents.DiplomacyActionView_ShowIngameUI() "
+        "pcall(function() Events.HideLeaderScreen() end)"
+    )
+
+
+# Persistent recorder for the engine's ASYNC diplomacy replies.  The Firaxis UI
+# never reads a deal/statement result in the same frame it sends a request: it
+# learns the AI's answer from Events.DiplomacyIncomingDeal(eFrom, eTo, eAction)
+# (DiplomacyDealView.lua:2805-2821) and Events.DiplomacyStatement(from, to,
+# kVariants) (DiplomacyActionView.lua:2745-2760).  Same pattern as the WC voter
+# (__civmcp_wc_handler): a global in the InGame state, re-installed after reload.
+_LUA_DIPLO_HOOK = """\
+if not __civmcp_diplo then
+    __civmcp_diplo = {seq = 0, deal = {}, stmt = {}}
+    Events.DiplomacyIncomingDeal.Add(function(eFrom, eTo, eAction)
+        __civmcp_diplo.seq = __civmcp_diplo.seq + 1
+        __civmcp_diplo.deal[eFrom] = {seq = __civmcp_diplo.seq, action = eAction}
+    end)
+    Events.DiplomacyStatement.Add(function(fromP, toP, kv)
+        local other = (fromP == Game.GetLocalPlayer()) and toP or fromP
+        __civmcp_diplo.seq = __civmcp_diplo.seq + 1
+        __civmcp_diplo.stmt[other] = {
+            seq = __civmcp_diplo.seq, sid = kv.SessionID, from = fromP,
+            type = DiplomacyManager.GetKeyName(kv.StatementType) or "",
+            sub = DiplomacyManager.GetKeyName(kv.StatementSubType) or "",
+        }
+    end)
+end
+-- AI partners answer a deal ONLY with a MAKE_DEAL statement carrying the
+-- verdict in kv.DealAction (DiplomacyActionView.lua MakeDeal_ApplyStatement ->
+-- DiploPopup_DealUpdated); DiplomacyIncomingDeal never fired in live play.
+-- Separate flag so games hooked by an older build get this handler too.
+if not __civmcp_diplo.dealStmt then
+    __civmcp_diplo.dealStmt = true
+    local bySub = {AI_ACCEPT_DEAL = DealProposalAction.ACCEPTED,
+        AI_REFUSE_DEAL = DealProposalAction.REJECTED, POSITIVE = DealProposalAction.ADJUSTED}
+    Events.DiplomacyStatement.Add(function(fromP, toP, kv)
+        if fromP == Game.GetLocalPlayer() then return end
+        if DiplomacyManager.GetKeyName(kv.StatementType) ~= "MAKE_DEAL" then return end
+        local sub = DiplomacyManager.GetKeyName(kv.StatementSubType) or ""
+        if sub == "NONE" or sub:find("^HUMAN_") then return end
+        local action = kv.DealAction or bySub[sub]
+        if action == nil or action == DealProposalAction.PENDING then return end
+        __civmcp_diplo.seq = __civmcp_diplo.seq + 1
+        __civmcp_diplo.deal[fromP] = {seq = __civmcp_diplo.seq, action = action}
+    end)
+end"""
 
 
 def _lua_get_unit(unit_index: int) -> str:

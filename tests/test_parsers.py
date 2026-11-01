@@ -291,6 +291,47 @@ class TestParseCities:
         cities, _ = parse_cities_response(["too|short"])
         assert len(cities) == 0
 
+    def test_citytiles_entries_keep_coordinates(self):
+        # Entries are NAME@x,y so the list separator must not be ","
+        lines = [self.CITY_LINE, "CITYTILES|0|DEER@12,13;WHEAT@13,14|MINE@6,11"]
+        cities, _ = parse_cities_response(lines)
+        assert cities[0].unimproved_resources == ["DEER@12,13", "WHEAT@13,14"]
+        assert cities[0].pillaged_improvements == ["MINE@6,11"]
+
+
+class TestParseCityProduction:
+    def test_disabled_reason(self):
+        from civ_mcp.lua.cities import parse_city_production_response
+
+        opts = parse_city_production_response(
+            [
+                "PROJECTS:",
+                "PROJECT|PROJECT_CREATE_HERO_ARTHUR|132|39|-1|DISABLED|Requires a Monument",
+                "BUILDING|BUILDING_MONUMENT|60|3|-1|REPAIR",
+            ]
+        )
+        assert opts[0].disabled_reason == "Requires a Monument"
+        assert not opts[0].is_repair
+        assert opts[1].is_repair and opts[1].disabled_reason == ""
+
+
+class TestVictoryCulture:
+    def test_zero_tourists_is_not_dominant(self):
+        from civ_mcp.lua.victory import parse_victory_progress_response
+        from civ_mcp.narrate import narrate_victory_progress
+
+        vp = parse_victory_progress_response(
+            [
+                "PLAYER|0|Mali|50|0|50|0|0|40|5|3|0|0|false|2|5.0|3.0|4.0",
+                "PLAYER|1|Rome|60|0|50|0|0|60|6|4|0|0|true|3|6.0|4.0|5.0",
+                "CULTURE|Rome|0|0|false",
+                "RELSLOTS|1|4",
+            ]
+        )
+        text = narrate_victory_progress(vp)
+        assert "DOMINANT" not in text
+        assert "path closed" not in text
+
 
 # ---------------------------------------------------------------------------
 # parse_map_response

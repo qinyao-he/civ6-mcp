@@ -17,7 +17,7 @@ works identically to the old monolithic ``lua_queries`` module.
 """
 
 # Re-export helpers & sentinel
-from civ_mcp.lua._helpers import SENTINEL  # noqa: F401
+from civ_mcp.lua._helpers import SENTINEL, lua_str  # noqa: F401
 from civ_mcp.lua.espionage import (  # noqa: F401
     build_get_spies_query,
     build_spy_escape_route,
@@ -41,20 +41,28 @@ from civ_mcp.lua.cities import (  # noqa: F401
 from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_check_diplomacy_session_state,
     build_check_war_state,
+    build_clear_stale_deals,
+    build_deal_accept,
+    build_deal_begin,
+    build_deal_cleanup,
     build_deal_options_query,
+    build_deal_read_counter,
+    build_deal_response_check,
+    build_deal_send,
+    build_diplo_action_poll,
     build_diplomacy_choices_query,
     build_diplomacy_query,
     build_diplomacy_respond,
     build_diplomacy_session_query,
     build_form_alliance,
     build_pending_deals_query,
+    build_end_session,
     build_propose_peace,
-    build_propose_trade,
     build_respond_to_deal,
-    build_test_trade,
     build_send_diplo_action,
+    build_session_open_check,
     build_war_close_session,
-    build_war_dismiss_view,
+    build_dismiss_diplomacy_view,
     parse_deal_options_response,
     parse_test_trade_response,
     parse_diplomacy_response,

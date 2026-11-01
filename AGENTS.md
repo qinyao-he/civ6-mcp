@@ -259,7 +259,7 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 - `get_great_people` — candidates, recruitment progress, and costs
 - `recruit_great_person(individual_id)` — recruit with accumulated GP points (check `[CAN RECRUIT]`)
 - `patronize_great_person(individual_id)` — buy instantly with gold or faith
-- `reject_great_person(individual_id)` — pass, advance to next candidate in that class
+- `reject_great_person(individual_id)` — pass: spends GP points (not faith); the same person stays the current candidate for rivals (now cheaper) until someone recruits them
 - Rivals will recruit what you pass on — recruiting quickly tends to be worth it
 - Once recruited, move the GP to its matching completed district; `unit_action(action='activate')`
 - If activation fails, the error message includes the requirements (district type, buildings needed)

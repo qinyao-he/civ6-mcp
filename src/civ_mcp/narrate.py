@@ -343,11 +343,15 @@ def narrate_cities(
             defense = f" | Gar:{garrison_str}"
         loyalty_str = ""
         if c.loyalty_per_turn < 0 or c.loyalty < 75:
-            flip_info = (
-                f", flips in {c.turns_to_loyalty_flip} turns"
-                if c.turns_to_loyalty_flip > 0
-                else ""
-            )
+            # GetTurnsToConversion is turns-to-flip only while losing loyalty;
+            # while gaining it is turns to full loyalty (LoyaltySupport.lua:27-39)
+            flip_info = ""
+            if c.turns_to_loyalty_flip > 0:
+                flip_info = (
+                    f", flips in {c.turns_to_loyalty_flip} turns"
+                    if c.loyalty_per_turn < 0
+                    else f", full in {c.turns_to_loyalty_flip} turns"
+                )
             loyalty_str = f" | !! Loyalty: {c.loyalty:.0f}/{c.loyalty_max:.0f} ({c.loyalty_per_turn:+.1f}/turn{flip_info})"
         # Growth display: show surplus and progress, not just turns
         if c.turns_to_grow <= 0 or c.food_surplus <= 0:
@@ -470,7 +474,8 @@ def narrate_city_production(options: list[lq.ProductionOption]) -> str:
         coords = ""
         if o.is_repair and o.repair_x is not None:
             coords = f" at ({o.repair_x},{o.repair_y})"
-        return f"  {o.item_name}{tag}{coords} (cost {o.cost}{t}{buy})"
+        blocked = f" [CANNOT START: {o.disabled_reason}]" if o.disabled_reason else ""
+        return f"  {o.item_name}{tag}{coords} (cost {o.cost}{t}{buy}){blocked}"
 
     lines = []
     if units:
@@ -1059,17 +1064,29 @@ def narrate_test_trade(result: lq.TestTradeResult) -> str:
             + ", ".join(_describe_trade_item(i) for i in their_proposed)
         )
 
-    if result.rejected:
+    if result.ai_action == "NONE":
+        lines.append(
+            "\nAI response: none received (timed out) — nothing was evaluated; retry"
+        )
+    elif result.ai_action == "EQUALIZE_FAILED":
+        lines.append(
+            "\nAI response: EQUALIZE_FAILED — the AI could not build a counter. "
+            "It either accepts this as-is or wants nothing to do with it; "
+            "mode='send' will tell (it only commits if the AI accepts)."
+        )
+    elif result.rejected:
         lines.append("\nAI response: REJECTED — will not trade at all")
     else:
         our_counter = [i for i in result.counter if i.side == "US"]
         their_counter = [i for i in result.counter if i.side == "THEM"]
         # Check if counter matches proposal
         proposed_key = sorted(
-            (i.side, i.item_type, i.amount, i.duration) for i in result.proposed
+            (i.side, i.item_type, i.amount, i.duration, i.value_id)
+            for i in result.proposed
         )
         counter_key = sorted(
-            (i.side, i.item_type, i.amount, i.duration) for i in result.counter
+            (i.side, i.item_type, i.amount, i.duration, i.value_id)
+            for i in result.counter
         )
         if proposed_key == counter_key:
             lines.append(
@@ -1117,11 +1134,14 @@ def narrate_policies(gov: lq.GovernmentStatus) -> str:
             "SLOT_MILITARY",
             "SLOT_ECONOMIC",
             "SLOT_DIPLOMATIC",
+            "SLOT_GREAT_PERSON",
             "SLOT_WILDCARD",
         ]:
             policies = by_type.get(slot_type, [])
             if policies:
-                label = slot_type.replace("SLOT_", "").title()
+                label = slot_type.replace("SLOT_", "").replace("_", " ").title()
+                if slot_type == "SLOT_GREAT_PERSON":
+                    label += " (wildcard slots only)"
                 lines.append(f"  {label}:")
                 for p in policies:
                     lines.append(f"    {p.name} ({p.policy_type}): {p.description}")
@@ -1761,8 +1781,10 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
             lines.append(f"  Our domestic tourists: {us.staycationers}")
             for name, our_tourists in vp.our_tourists_from.items():
                 their_dom = vp.their_staycationers.get(name, 0)
-                gap = their_dom - our_tourists
-                status = "DOMINANT" if gap <= 0 else f"need {gap} more"
+                # Dominance needs strictly more tourists (0 vs 0 is not dominant)
+                need = their_dom - our_tourists + 1
+                dominant = vp.culture_dominant_over.get(name, need <= 0)
+                status = "DOMINANT" if dominant else f"need {max(need, 1)} more"
                 lines.append(
                     f"  vs {name}: {our_tourists}/{their_dom} tourists ({status})"
                 )
@@ -1921,9 +1943,16 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
                 culture_gaps = []
                 for name, our_tourists in vp.our_tourists_from.items():
                     their_dom = vp.their_staycationers.get(name, 0)
-                    culture_gaps.append(their_dom - our_tourists)
+                    need = their_dom - our_tourists + 1
+                    if vp.culture_dominant_over.get(name, need <= 0):
+                        need = 0
+                    culture_gaps.append(max(need, 0))
                 max_gap = max(culture_gaps) if culture_gaps else 999
-                if max_gap <= 0:
+                if sum(vp.our_tourists_from.values()) == 0:
+                    assessments.append(
+                        ("Culture", 10, "No foreign tourists yet (tourism not started)")
+                    )
+                elif max_gap <= 0:
                     assessments.append(
                         ("Culture", 95, "CULTURALLY DOMINANT over all civs!")
                     )
@@ -1961,8 +1990,27 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
                         f"Religion in {converted}/{total_civs} civs",
                     )
                 )
+            elif vp.religions_max and vp.religions_founded >= vp.religions_max:
+                assessments.append(
+                    (
+                        "Religion",
+                        0,
+                        f"No founded religion and all {vp.religions_max} slots taken — path closed",
+                    )
+                )
             else:
-                assessments.append(("Religion", 0, "No founded religion — path closed"))
+                open_slots = (
+                    f"{vp.religions_max - vp.religions_founded}/{vp.religions_max}"
+                    if vp.religions_max
+                    else "some"
+                )
+                assessments.append(
+                    (
+                        "Religion",
+                        10,
+                        f"No religion yet — {open_slots} religion slots still open (Holy Site -> Great Prophet)",
+                    )
+                )
 
         # Diplomatic: steady accumulation
         if all_enabled or "VICTORY_DIPLOMATIC" in ev:

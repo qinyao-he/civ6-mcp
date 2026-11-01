@@ -16,6 +16,7 @@ from civ_mcp.lua.models import CityInfo, ProductionOption
 def build_cities_query() -> str:
     return """
 local me = Game.GetLocalPlayer()
+local pRes = Players[me]:GetResources()
 local hashName = {}
 for u in GameInfo.Units() do hashName[u.Hash] = u.UnitType end
 for b in GameInfo.Buildings() do hashName[b.Hash] = b.BuildingType end
@@ -100,6 +101,7 @@ for i, c in Players[me]:GetCities():Members() do
         end
     end
     -- Scan owned tiles for unimproved resources and pillaged improvements
+    -- (entries are "NAME@x,y", so the list separator must not be ",")
     local unimproved = {}
     local pillImprov = {}
     local cx2, cy2 = c:GetX(), c:GetY()
@@ -111,7 +113,8 @@ for i, c in Players[me]:GetCities():Members() do
             local imp = plot:GetImprovementType()
             if res >= 0 and imp < 0 then
                 local resInfo = GameInfo.Resources[res]
-                if resInfo then
+                -- Hide resources the player cannot see yet (PlotToolTip.lua:316)
+                if resInfo and pRes:IsResourceVisible(resInfo.Hash) then
                     table.insert(unimproved, resInfo.ResourceType:gsub("RESOURCE_","") .. "@" .. px .. "," .. py)
                 end
             end
@@ -154,7 +157,7 @@ for i, c in Players[me]:GetCities():Members() do
     end
     print(c:GetID() .. "|" .. nm .. "|" .. c:GetX() .. "," .. c:GetY() .. "|" .. c:GetPopulation() .. "|" .. string.format("%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", c:GetYield(0), c:GetYield(1), c:GetYield(2), c:GetYield(3), c:GetYield(4), c:GetYield(5)) .. "|" .. string.format("%.1f", g:GetHousing()) .. "|" .. amTotal .. "|" .. g:GetTurnsUntilGrowth() .. "|" .. producing .. "|" .. turnsLeft .. "|" .. defStr .. "|" .. garHP .. "/" .. garMax .. "|" .. wallHP .. "/" .. wallMax .. "|" .. table.concat(cityTargets, ";") .. "|" .. table.concat(pillDistricts, ";") .. "|" .. table.concat(distLocs, ";") .. "|" .. string.format("%.1f|%.1f|%.1f|%d", loy, loyMax, loyPT, loyFlip) .. "|" .. string.format("%.1f|%.1f|%d", g:GetFoodSurplus(), g:GetFood(), g:GetGrowthThreshold()) .. "|" .. table.concat(pillBuildings, ";") .. "|" .. garrisonUnit)
     if #unimproved > 0 or #pillImprov > 0 then
-        print("CITYTILES|" .. c:GetID() .. "|" .. table.concat(unimproved, ",") .. "|" .. table.concat(pillImprov, ","))
+        print("CITYTILES|" .. c:GetID() .. "|" .. table.concat(unimproved, ";") .. "|" .. table.concat(pillImprov, ";"))
     end
     if #allBuildings > 0 then
         print("CITYBLDG|" .. c:GetID() .. "|" .. table.concat(allBuildings, ","))
@@ -285,6 +288,24 @@ def build_city_production_query(city_id: int) -> str:
     return f"""
 {_lua_get_city(city_id)}
 local bq = pCity:GetBuildQueue()
+-- CanProduce(hash, true) is only the exclusion test (should the item be listed at all).
+-- The real check is CanProduce(hash, false, true), which also returns the failure
+-- reasons the production panel shows in red (ProductionPanel.lua:1574-1587, 2214-2218).
+local function whyNot(hash, ignoreNoLocation)
+    local called, ok, res = pcall(function() return bq:CanProduce(hash, false, true) end)
+    if not called or ok then return "" end
+    local out = {{}}
+    local fr = res and res[CityCommandResults.FAILURE_REASONS]
+    if fr then
+        for _, v in ipairs(fr) do
+            if not (ignoreNoLocation and v == "LOC_DISTRICT_ZONE_NO_SUITABLE_LOCATION") then
+                table.insert(out, (Locale.Lookup(v):gsub("%[[^%]]*%]", ""):gsub("|", "/")))
+            end
+        end
+        if ignoreNoLocation and #out == 0 then return "" end
+    end
+    return #out > 0 and table.concat(out, "; ") or "cannot start now"
+end
 local goldIdx = GameInfo.Yields["YIELD_GOLD"].Index
 local cityGold = pCity:GetGold()
 local function getGoldCost(hash, isUnit)
@@ -320,7 +341,7 @@ for unit in GameInfo.Units() do
                 local t = bq:GetTurnsLeft(unit.Hash)
                 local gc = getGoldCost(unit.Hash, true)
                 local adjCost = unit.Cost
-                pcall(function() local c = bq:GetProductionCost(unit.Hash); if c > 0 then adjCost = math.floor(c) end end)
+                pcall(function() local c = bq:GetUnitCost(unit.Index); if c > 0 then adjCost = math.floor(c) end end)
                 print("UNIT|" .. unit.UnitType .. "|" .. adjCost .. "|" .. t .. "|" .. gc)
             end
         end
@@ -340,7 +361,7 @@ for bldg in GameInfo.Buildings() do
                 gc = getGoldCost(bldg.Hash, false)
             end
             local adjCost = bldg.Cost
-            pcall(function() local c = bq:GetProductionCost(bldg.Hash); if c > 0 then adjCost = math.floor(c) end end)
+            pcall(function() local c = bq:GetBuildingCost(bldg.Index); if c > 0 then adjCost = math.floor(c) end end)
             print("BUILDING|" .. bldg.BuildingType .. "|" .. adjCost .. "|" .. t .. "|" .. gc)
         end
     end
@@ -350,8 +371,10 @@ for dist in GameInfo.Districts() do
     if bq:CanProduce(dist.Hash, true) then
         local t = bq:GetTurnsLeft(dist.Hash)
         local adjCost = dist.Cost
-        pcall(function() local c = bq:GetProductionCost(dist.Hash); if c > 0 then adjCost = math.floor(c) end end)
-        print("DISTRICT|" .. dist.DistrictType .. "|" .. adjCost .. "|" .. t .. "|-1")
+        pcall(function() local c = bq:GetDistrictCost(dist.Index); if c > 0 then adjCost = math.floor(c) end end)
+        -- NO_SUITABLE_LOCATION alone is fine: a tile can still be purchased (ProductionPanel.lua:1941-1956)
+        local why = whyNot(dist.Hash, true)
+        print("DISTRICT|" .. dist.DistrictType .. "|" .. adjCost .. "|" .. t .. "|-1" .. (why ~= "" and ("|DISABLED|" .. why) or ""))
     end
 end
 print("PROJECTS:")
@@ -359,8 +382,9 @@ for proj in GameInfo.Projects() do
     if bq:CanProduce(proj.Hash, true) then
         local t = bq:GetTurnsLeft(proj.Hash)
         local adjCost = proj.Cost
-        pcall(function() local c = bq:GetProductionCost(proj.Hash); if c > 0 then adjCost = math.floor(c) end end)
-        print("PROJECT|" .. proj.ProjectType .. "|" .. adjCost .. "|" .. t .. "|-1")
+        pcall(function() local c = bq:GetProjectCost(proj.Index); if c > 0 then adjCost = math.floor(c) end end)
+        local why = whyNot(proj.Hash, false)
+        print("PROJECT|" .. proj.ProjectType .. "|" .. adjCost .. "|" .. t .. "|-1" .. (why ~= "" and ("|DISABLED|" .. why) or ""))
     end
 end
 -- Pillaged districts/buildings that can be repaired via production queue
@@ -378,7 +402,7 @@ for _, d in pCity:GetDistricts():Members() do
             if canRepair then
                 local t = bq:GetTurnsLeft(dInfo.Hash)
                 local adjCost = dInfo.Cost
-                pcall(function() local c = bq:GetProductionCost(dInfo.Hash); if c > 0 then adjCost = math.floor(c) end end)
+                pcall(function() local c = bq:GetDistrictCost(dInfo.Index); if c > 0 then adjCost = math.floor(c) end end)
                 print("DISTRICT|" .. dInfo.DistrictType .. "|" .. adjCost .. "|" .. t .. "|-1|REPAIR|" .. d:GetX() .. "," .. d:GetY())
             end
         end
@@ -392,7 +416,7 @@ for bldg in GameInfo.Buildings() do
         if canRepair then
             local t = bq:GetTurnsLeft(bldg.Hash)
             local adjCost = bldg.Cost
-            pcall(function() local c = bq:GetProductionCost(bldg.Hash); if c > 0 then adjCost = math.floor(c) end end)
+            pcall(function() local c = bq:GetBuildingCost(bldg.Index); if c > 0 then adjCost = math.floor(c) end end)
             print("BUILDING|" .. bldg.BuildingType .. "|" .. adjCost .. "|" .. t .. "|-1|REPAIR")
         end
     end
@@ -451,6 +475,9 @@ if not bq:CanProduce(item.Hash, true) then
         if reason == "" and item.PrereqBuildingType then
             reason = " (requires " .. item.PrereqBuildingType .. ")"
         end
+        if reason == "" and item.RequiredBuilding then
+            reason = " (requires " .. item.RequiredBuilding .. ")"
+        end
         if reason == "" then
             -- Check if building is already built in this city
             local buildings = pCity:GetBuildings()
@@ -489,7 +516,22 @@ end
 local tCheck = {{}}
 tCheck[CityOperationTypes.{param_key}] = item.Hash
 {xy_check_params}
-local canStart = CityManager.CanStartOperation(pCity, CityOperationTypes.BUILD, tCheck, true)
+local canStart, startRes = CityManager.CanStartOperation(pCity, CityOperationTypes.BUILD, tCheck, true)
+-- Failure reasons, same sources the production panel / placement UI read
+local reasons, seenR = {{}}, {{}}
+pcall(function()
+    local _, qRes = bq:CanProduce(item.Hash, false, true)
+    for _, r in ipairs({{startRes, qRes}}) do
+        local fr = r and r[CityCommandResults.FAILURE_REASONS]
+        if fr then for _, v in ipairs(fr) do
+            if not seenR[v] then
+                seenR[v] = true
+                table.insert(reasons, (Locale.Lookup(v):gsub("%[[^%]]*%]", ""):gsub("|", "/")))
+            end
+        end end
+    end
+end)
+local reasonStr = #reasons > 0 and ("|REASONS:" .. table.concat(reasons, "; ")) or ""
 local tParams = {{}}
 tParams[CityOperationTypes.{param_key}] = item.Hash
 {xy_params}
@@ -514,9 +556,9 @@ else
     if #pillaged > 0 then
         print("MAYBE:PRODUCING|{
         item_name
-    }|canStart=false|PILLAGED:" .. table.concat(pillaged, ","))
+    }|canStart=false|PILLAGED:" .. table.concat(pillaged, ",") .. reasonStr)
     else
-        print("MAYBE:PRODUCING|{item_name}|canStart=false")
+        print("MAYBE:PRODUCING|{item_name}|canStart=false" .. reasonStr)
     end
 end
 print("{SENTINEL}")
@@ -710,10 +752,10 @@ def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:
                 cid = int(p[1])
                 if cid in city_by_id:
                     city_by_id[cid].unimproved_resources = [
-                        r for r in p[2].split(",") if r
+                        r for r in p[2].split(";") if r
                     ]
                     city_by_id[cid].pillaged_improvements = [
-                        r for r in p[3].split(",") if r
+                        r for r in p[3].split(";") if r
                     ]
             continue
         if line.startswith("CITYBLDG|"):
@@ -797,6 +839,9 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
         parts = line.split("|")
         if len(parts) >= 3 and parts[0] in ("UNIT", "BUILDING", "DISTRICT", "PROJECT"):
             is_repair = len(parts) > 5 and parts[5] == "REPAIR"
+            disabled_reason = (
+                parts[6] if len(parts) > 6 and parts[5] == "DISABLED" else ""
+            )
             repair_x = None
             repair_y = None
             if is_repair and parts[0] == "DISTRICT" and len(parts) > 6:
@@ -813,6 +858,7 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
                     is_repair=is_repair,
                     repair_x=repair_x,
                     repair_y=repair_y,
+                    disabled_reason=disabled_reason,
                 )
             )
     return options

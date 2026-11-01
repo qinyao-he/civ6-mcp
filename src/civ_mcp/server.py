@@ -330,12 +330,35 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     popup_watcher.start()
     watchdog.start()
 
-    # Start the web dashboard API as a background task (port 8000)
-    web_app = create_app(gs)
-    uvi_config = uvicorn.Config(web_app, host="0.0.0.0", port=8000, log_level="info")
-    uvi_server = uvicorn.Server(uvi_config)
-    api_task = asyncio.create_task(uvi_server.serve())
-    log.info("Web API starting on http://0.0.0.0:8000")
+    # Start the read-only web dashboard API as a background task. Loopback by
+    # default (it has no auth); CIV_MCP_WEB_HOST overrides, CIV_MCP_WEB_PORT=0
+    # disables it.
+    web_host = os.environ.get("CIV_MCP_WEB_HOST", "127.0.0.1")
+    web_port = int(os.environ.get("CIV_MCP_WEB_PORT", "8000"))
+    uvi_server = None
+    api_task = None
+    if web_port:
+        web_app = create_app(gs)
+        uvi_config = uvicorn.Config(
+            web_app, host=web_host, port=web_port, log_level="info"
+        )
+        uvi_server = uvicorn.Server(uvi_config)
+
+        async def _serve_web() -> None:
+            # uvicorn calls sys.exit(1) when the port is taken (e.g. a second
+            # MCP client started its own server); that must not kill MCP.
+            try:
+                await uvi_server.serve()
+            except SystemExit:
+                log.warning(
+                    "Web API could not start on %s:%d (port in use?) — "
+                    "MCP tools are unaffected",
+                    web_host,
+                    web_port,
+                )
+
+        api_task = asyncio.create_task(_serve_web())
+        log.info("Web API starting on http://%s:%d", web_host, web_port)
 
     try:
         yield AppContext(
@@ -352,8 +375,9 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         await watchdog.stop()
         await camera.stop()
         await popup_watcher.stop()
-        uvi_server.should_exit = True
-        await api_task
+        if uvi_server and api_task:
+            uvi_server.should_exit = True
+            await api_task
         await conn.disconnect()
 
 
@@ -407,6 +431,17 @@ def _result_summary(result: str) -> str:
     return line[:120] + "..." if len(line) > 120 else line
 
 
+# Kill + relaunch the game after repeated connection failures. On by default
+# only for eval auto-boot runs (CIV_MCP_SAVE_FILE); CIV_MCP_AUTO_RECOVER=1/0
+# overrides.
+_AUTO_RECOVER = (
+    os.environ.get(
+        "CIV_MCP_AUTO_RECOVER", "1" if os.environ.get("CIV_MCP_SAVE_FILE") else "0"
+    )
+    == "1"
+)
+
+
 async def _logged(
     ctx: Context,
     tool_name: str,
@@ -448,9 +483,17 @@ async def _logged(
         await logger.log_error(tool_name, result)
 
         # Connection-loss recovery: after consecutive failures,
-        # the game has likely crashed. Auto-restart from autosave.
+        # the game has likely crashed. Auto-restart from autosave — only for
+        # unattended eval runs; interactively the game may just be loading,
+        # and killing it would discard the player's unsaved progress.
         _logged._conn_errors = getattr(_logged, "_conn_errors", 0) + 1
-        if _logged._conn_errors >= 5:
+        if _logged._conn_errors >= 5 and not _AUTO_RECOVER:
+            result += (
+                "\nThe game has been unreachable for several calls. If it is still"
+                " loading, wait and retry; if it crashed or hung, call"
+                " restart_and_load with the latest 0_MCP_ autosave."
+            )
+        elif _logged._conn_errors >= 5:
             log.error(
                 "CONNECTION RECOVERY: %d consecutive connection failures "
                 "— triggering restart_and_load",
@@ -1312,7 +1355,8 @@ async def propose_trade(
         request_favor: Diplomatic favor to request from them
         request_open_borders: True to request their open borders
         joint_war_target: Player ID of a third civ to declare joint war against
-        mode: "send" to commit the deal, "test" to preview AI's counter-offer without committing
+        mode: "send" commits only if the AI accepts exactly these terms (a counter-offer
+              is reported, never committed); "test" previews the AI's counter-offer
 
     Examples: Gift 100 gold: offer_gold=100. Trade silk for 3 gpt: offer_resources="RESOURCE_SILK", request_gold_per_turn=3.
     Mutual open borders: offer_open_borders=True, request_open_borders=True.
@@ -1948,7 +1992,17 @@ async def end_turn(
     _MAX_HANG_RETRIES = 3
     _HANG_EXTRA_WAIT = [0, 15, 30]  # extra seconds before retry per attempt
 
-    if result.startswith("HANG:") and not gs._hang_retry_active:
+    if result.startswith("HANG:") and not _AUTO_RECOVER:
+        # Interactive: the hung game still holds the player's session; killing
+        # it is the agent's (or player's) call, and an in-game load is faster.
+        hang_save = result.split("|", 1)[0].split(":")[2]
+        result += (
+            f"\nThe game was left running (auto-restart is off outside eval runs)."
+            f" Call end_turn again to keep waiting, or load_game_save('{hang_save}')"
+            f" to reload this turn in-game. If the replay hangs again, load an"
+            f" earlier 0_MCP_ save and play the turn differently."
+        )
+    elif result.startswith("HANG:") and not gs._hang_retry_active:
         parts = result.split("|", 1)
         hang_info = parts[
             0
@@ -1989,6 +2043,8 @@ async def end_turn(
                     # Step 1: Kill + relaunch + OCR load
                     restart_result = await game_launcher.restart_and_load(hang_save)
                     log.info("HANG RECOVERY: restart_and_load: %s", restart_result)
+                    if restart_result.startswith("ABORTED"):
+                        return f"{result}\n{restart_result}"
 
                     # Step 2: Reconnect
                     conn = gs.conn
@@ -2542,13 +2598,15 @@ async def patronize_great_person(
 
 @mcp.tool()
 async def reject_great_person(ctx: Context, individual_id: int) -> str:
-    """Pass on a Great Person (skip to the next one in that class).
+    """Pass on a Great Person you could recruit but don't want.
 
     Args:
         individual_id: The individual's ID (from get_great_people output)
 
-    Costs faith. The next Great Person in that class becomes available.
-    Use when you don't want the current GP and want to save points for a better one.
+    Costs Great Person points (not faith); the rest of your points carry over.
+    The timeline does NOT advance: the same individual stays the candidate (and
+    gets cheaper for rivals by the points you spent) until another civ recruits
+    them, and only then does the next one in that class appear.
     """
     gs = _get_game(ctx)
     return await _logged(

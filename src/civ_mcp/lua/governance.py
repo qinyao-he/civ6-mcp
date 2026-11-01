@@ -11,6 +11,7 @@ from civ_mcp.lua._helpers import (
     _lua_get_city,
     _lua_get_unit,
     _lua_get_unit_gamecore,
+    lua_str,
 )
 from civ_mcp.lua.models import (
     AppointedGovernor,
@@ -46,9 +47,10 @@ if govIdx and govIdx >= 0 then
 end
 local numSlots = pCulture:GetNumPolicySlots()
 print("GOV|" .. govType .. "|" .. govName:gsub("|","/") .. "|" .. numSlots)
-local slotNames = {[0]="SLOT_ECONOMIC", [1]="SLOT_MILITARY", [2]="SLOT_DIPLOMATIC", [3]="SLOT_WILDCARD", [4]="SLOT_WILDCARD"}
 for s = 0, numSlots - 1 do
-    local slotType = slotNames[pCulture:GetSlotType(s)] or ("SLOT_" .. pCulture:GetSlotType(s))
+    -- Same lookup as GovernmentScreen.lua:2289 (index 3 is SLOT_GREAT_PERSON, 4 is SLOT_WILDCARD)
+    local slotRow = GameInfo.GovernmentSlots[pCulture:GetSlotType(s)]
+    local slotType = slotRow and slotRow.GovernmentSlotType or ("SLOT_" .. pCulture:GetSlotType(s))
     local policyIdx = pCulture:GetSlotPolicy(s)
     local policyType = "NONE"
     local policyName = "Empty"
@@ -88,66 +90,71 @@ def build_set_policies(assignments: dict[int, str]) -> str:
 
     assignments maps slot_index -> policy_type string.
     Slots not listed keep their current policy. Use "NONE" to explicitly clear a slot.
-    Three-step: pre-checks (before UNLOCK), UNLOCK_POLICIES, then RequestPolicyChanges.
 
-    Pre-checks run before UNLOCK_POLICIES because CanSlotPolicy is reliable there.
-    It becomes stale same-frame after UNLOCK_POLICIES in the same Lua string.
+    Mirrors GovernmentScreen.lua: slot legality comes from GameInfo.GovernmentSlots
+    (AllowsAnyPolicy is true only for SLOT_WILDCARD) and the change is sent as one
+    RequestPolicyChanges(clearList, addList), which applies removals first.
+
+    Culture:CanSlotPolicy() is false for any policy that is already active
+    (GovernmentScreen.lua:24: "CanSlotPolicy() first checks !IsPolicyActive"), so
+    it is only consulted for cards that are not slotted yet. A card that is being
+    moved is checked against the slot table instead, and its old slot is added to
+    clearList, the same as dragging a card between slots in the UI.
     """
-    pre_checks = []  # policy lookup + CanSlotPolicy + type check — BEFORE UNLOCK_POLICIES
-    add_entries = []  # addList[slot] = hash — AFTER UNLOCK_POLICIES
-    clear_entries = []  # clearList entries — only slots we're touching
-
-    for slot_idx, policy_type in assignments.items():
-        # Always clear the slot we're about to reassign (or explicitly clearing)
-        clear_entries.append(f"table.insert(clearList, {slot_idx})")
-
-        if policy_type.upper() == "NONE":
-            # Explicit clear — add to clearList but skip addList/pre-checks
-            continue
-
-        pre_checks.append(
-            f'local pe_{slot_idx} = GameInfo.Policies["{policy_type}"]; '
-            f"if pe_{slot_idx} == nil then {_bail(f'ERR:POLICY_NOT_FOUND|{policy_type}')} end; "
-            # CanSlotPolicy pre-check (reliable before UNLOCK_POLICIES).
-            # CanSlotPolicy returns false when the policy is already in that exact slot,
-            # so we also check alreadyThere to avoid false positives on replace-in-place.
-            f"local canSlot_{slot_idx} = pCulture:CanSlotPolicy(pe_{slot_idx}.Index, {slot_idx}); "
-            f"local alreadyThere_{slot_idx} = (pCulture:GetSlotPolicy({slot_idx}) == pe_{slot_idx}.Index); "
-            f"if not canSlot_{slot_idx} and not alreadyThere_{slot_idx} then "
-            f'local pType_{slot_idx} = pe_{slot_idx}.GovernmentSlotType or "unknown"; '
-            f"local st_{slot_idx} = pCulture:GetSlotType({slot_idx}); "
-            f'local sName_{slot_idx} = slotNames[st_{slot_idx}] or ("type_" .. st_{slot_idx}); '
-            f"{_bail_lua(f''' "ERR:CANNOT_SLOT|{policy_type} (" .. pType_{slot_idx} .. ") rejected for slot {slot_idx} (" .. sName_{slot_idx} .. ")" ''')} end; "
-            # Belt-and-suspenders type string check, now covers Economic/Military/Diplomatic (sType < 3)
-            f"local sType_{slot_idx} = pCulture:GetSlotType({slot_idx}); "
-            f"local pSlot_{slot_idx} = slotTypeMap[pe_{slot_idx}.GovernmentSlotType] or -1; "
-            f"if sType_{slot_idx} < 3 and pSlot_{slot_idx} ~= sType_{slot_idx} "
-            f"  and pe_{slot_idx}.GovernmentSlotType ~= 'SLOT_WILDCARD' then "
-            f'local sName = slotNames[sType_{slot_idx}] or "unknown"; '
-            f'local pType = pe_{slot_idx}.GovernmentSlotType or "unknown"; '
-            f"{_bail_lua(f''' "ERR:SLOT_MISMATCH|{policy_type} (" .. pType .. ") cannot go in slot {slot_idx} (" .. sName .. ")" ''')} end"
-        )
-        add_entries.append(f"addList[{slot_idx}] = pe_{slot_idx}.Hash")
-
-    pre_lua = "; ".join(pre_checks)
-    add_lua = "; ".join(add_entries)
-    clear_lua = "; ".join(clear_entries)
-
+    want = {
+        int(slot): (None if pol.upper() == "NONE" else pol)
+        for slot, pol in assignments.items()
+    }
+    assign_lua = ", ".join(
+        f"[{slot}]={lua_str(pol)}" if pol else f"[{slot}]=false"
+        for slot, pol in want.items()
+    )
     return f"""
 local me = Game.GetLocalPlayer()
 local pCulture = Players[me]:GetCulture()
 local numSlots = pCulture:GetNumPolicySlots()
 if numSlots <= 0 then {_bail("ERR:NO_GOVERNMENT|No government selected")} end
-local slotNames = {{[0]="Economic", [1]="Military", [2]="Diplomatic", [3]="Wildcard", [4]="Wildcard"}}
-local slotTypeMap = {{SLOT_ECONOMIC=0, SLOT_MILITARY=1, SLOT_DIPLOMATIC=2, SLOT_WILDCARD=3, SLOT_GREAT_PERSON=4}}
-{pre_lua}
+local assign = {{{assign_lua}}}
+local function slotRow(s) return GameInfo.GovernmentSlots[pCulture:GetSlotType(s)] end
+local function slotName(s) local r = slotRow(s); return r and r.GovernmentSlotType or "?" end
+local curSlotOf = {{}}
+for s = 0, numSlots - 1 do
+    local pIdx = pCulture:GetSlotPolicy(s)
+    if pIdx >= 0 then curSlotOf[pIdx] = s end
+end
+local clearSet, addList, seen, moved = {{}}, {{}}, {{}}, {{}}
+for s, pType in pairs(assign) do
+    if s < 0 or s >= numSlots then {_bail_lua('"ERR:BAD_SLOT|slot " .. s .. " does not exist (slots 0-" .. (numSlots - 1) .. ")"')} end
+    clearSet[s] = true
+    if pType then
+        local pe = GameInfo.Policies[pType]
+        if pe == nil then {_bail_lua('"ERR:POLICY_NOT_FOUND|" .. pType')} end
+        if seen[pType] then {_bail_lua('"ERR:DUPLICATE|" .. pType .. " assigned to both slot " .. seen[pType] .. " and slot " .. s')} end
+        seen[pType] = s
+        local row = slotRow(s)
+        if row == nil or not (row.AllowsAnyPolicy or row.GovernmentSlotType == pe.GovernmentSlotType) then
+            {_bail_lua('"ERR:SLOT_MISMATCH|" .. pType .. " (" .. tostring(pe.GovernmentSlotType) .. ") cannot go in slot " .. s .. " (" .. slotName(s) .. ")"')}
+        end
+        local from = curSlotOf[pe.Index]
+        if from == nil then
+            -- Not slotted yet: CanSlotPolicy is authoritative (unlocked, not obsolete, ...)
+            if not pCulture:CanSlotPolicy(pe.Index, s) then
+                {_bail_lua('"ERR:CANNOT_SLOT|" .. pType .. " (" .. tostring(pe.GovernmentSlotType) .. ") rejected for slot " .. s .. " (" .. slotName(s) .. ")"')}
+            end
+        elseif from ~= s and assign[from] == nil then
+            -- Moving an active card: vacate its old slot in the same request
+            clearSet[from] = true
+            table.insert(moved, pType .. " " .. from .. "->" .. s .. " (slot " .. from .. " now empty)")
+        end
+        addList[s] = pe.Hash
+    end
+end
 UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}})
 local clearList = {{}}
-{clear_lua}
-local addList = {{}}
-{add_lua}
+for s in pairs(clearSet) do table.insert(clearList, s) end
 pCulture:RequestPolicyChanges(clearList, addList)
-print("OK:POLICIES_SET|Policies updated. Use get_policies to verify.")
+local note = #moved > 0 and (" Moved: " .. table.concat(moved, "; ") .. ".") or ""
+print("OK:POLICIES_SET|Policies updated." .. note .. " Use get_policies to verify.")
 print("{SENTINEL}")
 """
 
@@ -367,7 +374,10 @@ def build_promote_unit(unit_index: int, promotion_type: str) -> str:
     """Apply a promotion to a unit (GameCore context).
 
     Uses GameCore SetPromotion because InGame RequestCommand(PROMOTE)
-    silently fails (persistent bug across Games 1, 4, and 5).
+    silently fails (persistent bug across Games 1, 4, and 5). Because this
+    bypasses the engine command, the native side effects (partial heal, turn
+    ends) are applied by hand so the tool cannot be used for a free full
+    heal mid-combat.
     """
     return f"""
 {_lua_get_unit_gamecore(unit_index)}
@@ -400,7 +410,12 @@ end
 -- Verify: if stored is still > 0 after zeroing, log it for diagnostics
 local storedAfter = 0
 pcall(function() storedAfter = exp:GetStoredPromotions() end)
-pcall(function() unit:SetDamage(0) end)
+-- Mirror the native PROMOTE command: heal EXPERIENCE_PROMOTE_HEALED HP
+-- (50 in the shipped rules, not a full heal) and end the unit's turn.
+local healAmt = 50
+pcall(function() healAmt = tonumber(GameInfo.GlobalParameters["EXPERIENCE_PROMOTE_HEALED"].Value) or 50 end)
+pcall(function() unit:SetDamage(math.max(0, unit:GetDamage() - healAmt)) end)
+UnitManager.FinishMoves(unit)
 local promoName = Locale.Lookup(promo.Name)
 print("OK:PROMOTED|" .. promoName .. "|stored:" .. stored .. "->" .. storedAfter)
 print("{SENTINEL}")

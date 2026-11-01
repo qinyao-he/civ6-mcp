@@ -274,33 +274,43 @@ async def dismiss_popup(conn: GameConnection) -> str:
 # ------------------------------------------------------------------
 
 
+# Autosaves written by this server process. Cleanup only ever deletes these,
+# so MCP saves left by earlier runs or other games are kept (GitHub #27).
+_saved_this_run: set[str] = set()
+
+
 async def save_game(conn: GameConnection, name: str) -> str:
     """Create a named save. Used for MCP per-turn autosaves."""
     lines = await conn.execute_write(
         f"local gf = {{}}; "
-        f'gf.Name = "{name}"; '
+        f"gf.Name = {lq.lua_str(name)}; "
         f"gf.Location = SaveLocations.LOCAL_STORAGE; "
         f"gf.Type = SaveTypes.SINGLE_PLAYER; "
         f"gf.IsAutosave = false; "
         f"gf.IsQuicksave = false; "
         f"Network.SaveGame(gf); "
-        f'print("OK|{name}"); '
+        f'print("OK|" .. gf.Name); '
         f'print("{lq.SENTINEL}")'
     )
     if any("OK|" in l for l in lines):
+        _saved_this_run.add(name)
         return f"Saved: {name}"
     return f"Save may have failed: {' '.join(lines)}"
 
 
 def cleanup_old_autosaves(keep: int = 5) -> None:
-    """Delete MCP autosaves older than the most recent `keep` saves."""
+    """Delete this run's MCP autosaves older than the most recent `keep`."""
     import glob
     import os
 
     from .game_launcher import SINGLE_SAVE_DIR
 
     pattern = os.path.join(SINGLE_SAVE_DIR, "0_MCP_*.Civ6Save")
-    saves = glob.glob(pattern)
+    saves = [
+        p
+        for p in glob.glob(pattern)
+        if os.path.basename(p).removesuffix(".Civ6Save") in _saved_this_run
+    ]
     if len(saves) <= keep:
         return
     saves.sort(key=os.path.getmtime, reverse=True)
@@ -452,69 +462,84 @@ async def load_game_save(conn: GameConnection, save_name: str) -> str:
        reliable — works for autosaves and quicksaves that Lua can't find).
     """
     import asyncio
-    import sys
 
-    # On the Aspyr Linux port, Network.LoadGame silently does nothing
-    # (same as Network.SaveGame). Skip Lua tier and go straight to OCR
-    # menu navigation which actually works.
-    if sys.platform != "linux":
-        # Tier 1: Lua query-match-load (Windows/macOS only)
-        try:
-            await conn.execute_write(
-                f"if not ExposedMembers then ExposedMembers = {{}} end; "
-                f"ExposedMembers.MCPLoadResult = nil; "
-                f"ExposedMembers.MCPLoadDone = false; "
-                f"local function OnResults(fileList, qid) "
-                f"  UI.CloseFileListQuery(qid); "
-                f"  LuaEvents.FileListQueryResults.Remove(OnResults); "
-                f"  for i, s in ipairs(fileList) do "
-                f'    if s.Name == "{save_name}" then '
-                f'      ExposedMembers.MCPLoadResult = "FOUND"; '
-                f"      ExposedMembers.MCPLoadDone = true; "
-                f"      Network.LeaveGame(); "
-                f"      Network.LoadGame(s, ServerType.SERVER_TYPE_NONE); "
-                f"      return "
-                f"    end "
-                f"  end; "
-                f'  ExposedMembers.MCPLoadResult = "NOT_FOUND"; '
-                f"  ExposedMembers.MCPLoadDone = true; "
-                f"end; "
-                f"LuaEvents.FileListQueryResults.Add(OnResults); "
-                f"local opts = SaveLocationOptions.NORMAL + SaveLocationOptions.AUTOSAVE "
-                f"  + SaveLocationOptions.QUICKSAVE + SaveLocationOptions.LOAD_METADATA; "
-                f"UI.QuerySaveGameList(SaveLocations.LOCAL_STORAGE, SaveTypes.SINGLE_PLAYER, opts); "
-                f'print("QUERY_SENT"); '
-                f'print("{lq.SENTINEL}")'
-            )
+    save_name = save_name.removesuffix(".Civ6Save")
+    if (
+        not save_name
+        or "/" in save_name
+        or "\\" in save_name
+        or save_name.startswith(".")
+    ):
+        return f"Error: Invalid save name {save_name!r} — pass a bare name such as 0_MCP_0079."
+    # Tier 1: Lua query-match-load. UI.QuerySaveGameList may report Name with
+    # the ".Civ6Save" extension (seen on the Linux port), so match either form.
+    # An exact-name miss here was previously misread as Network.LoadGame not
+    # working on Linux (GitHub #16).
+    want = lq.lua_str(save_name)
+    want_ext = lq.lua_str(save_name + ".Civ6Save")
+    try:
+        await conn.execute_write(
+            f"if not ExposedMembers then ExposedMembers = {{}} end; "
+            f"ExposedMembers.MCPLoadResult = nil; "
+            f"ExposedMembers.MCPLoadDone = false; "
+            f"local function OnResults(fileList, qid) "
+            f"  UI.CloseFileListQuery(qid); "
+            f"  LuaEvents.FileListQueryResults.Remove(OnResults); "
+            f"  for i, s in ipairs(fileList) do "
+            f"    if s.Name == {want} or s.Name == {want_ext} then "
+            f'      ExposedMembers.MCPLoadResult = "FOUND"; '
+            f"      ExposedMembers.MCPLoadDone = true; "
+            f"      Network.LeaveGame(); "
+            f"      Network.LoadGame(s, ServerType.SERVER_TYPE_NONE); "
+            f"      return "
+            f"    end "
+            f"  end; "
+            f'  ExposedMembers.MCPLoadResult = "NOT_FOUND"; '
+            f"  ExposedMembers.MCPLoadDone = true; "
+            f"end; "
+            f"LuaEvents.FileListQueryResults.Add(OnResults); "
+            f"local opts = SaveLocationOptions.NORMAL + SaveLocationOptions.AUTOSAVE "
+            f"  + SaveLocationOptions.QUICKSAVE + SaveLocationOptions.LOAD_METADATA; "
+            f"UI.QuerySaveGameList(SaveLocations.LOCAL_STORAGE, SaveTypes.SINGLE_PLAYER, opts); "
+            f'print("QUERY_SENT"); '
+            f'print("{lq.SENTINEL}")'
+        )
 
-            for _ in range(20):
-                await asyncio.sleep(0.25)
+        for _ in range(20):
+            await asyncio.sleep(0.25)
+            try:
                 check = await conn.execute_write(
                     f"if ExposedMembers.MCPLoadDone then "
                     f'  print("RESULT|" .. tostring(ExposedMembers.MCPLoadResult)) '
                     f'else print("PENDING") end; '
                     f'print("{lq.SENTINEL}")'
                 )
-                for line in check:
-                    if line == "RESULT|FOUND":
-                        return (
-                            f"Loading save: {save_name}. Game will reload — "
-                            f"wait ~10 seconds then call get_game_overview to verify."
-                        )
-                    if line == "RESULT|NOT_FOUND":
-                        break  # fall through to Tier 2
-                else:
-                    continue
-                break  # NOT_FOUND — try filesystem
+            except Exception:
+                check = []
+            # Network.LeaveGame() tears down the InGame state right after the
+            # callback marks FOUND, so a poll that errors or gets no reply
+            # means the load is under way. Falling through to Tier 2 here
+            # used to kill the game that was already loading the save.
+            if not any(line.startswith(("RESULT|", "PENDING")) for line in check):
+                return (
+                    f"Loading save: {save_name}. Game will reload — "
+                    f"wait ~10 seconds then call get_game_overview to verify."
+                )
+            for line in check:
+                if line == "RESULT|FOUND":
+                    return (
+                        f"Loading save: {save_name}. Game will reload — "
+                        f"wait ~10 seconds then call get_game_overview to verify."
+                    )
+                if line == "RESULT|NOT_FOUND":
+                    break  # fall through to Tier 2
+            else:
+                continue
+            break  # NOT_FOUND — try filesystem
 
-            log.info("Lua query did not find '%s', trying filesystem", save_name)
-        except Exception:
-            log.debug("Lua load_game_save failed", exc_info=True)
-    else:
-        log.info(
-            "Linux: skipping Lua load (Aspyr port bug), using OCR nav for '%s'",
-            save_name,
-        )
+        log.info("Lua query did not find '%s', trying filesystem", save_name)
+    except Exception:
+        log.debug("Lua load_game_save failed", exc_info=True)
 
     # Tier 2: Filesystem verify + OCR menu load
     import os

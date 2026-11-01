@@ -295,6 +295,7 @@ class ProductionOption:
     is_repair: bool = False  # True if repairing a pillaged district/building
     repair_x: int | None = None  # district repair X coordinate
     repair_y: int | None = None  # district repair Y coordinate
+    disabled_reason: str = ""  # listed but cannot start now (e.g. "needs Monument")
 
 
 @dataclass
@@ -698,6 +699,9 @@ class VictoryProgress:
     their_staycationers: dict[str, int] = field(
         default_factory=dict
     )  # civ_name -> domestic tourists
+    culture_dominant_over: dict[str, bool] = field(
+        default_factory=dict
+    )  # civ_name -> Culture:IsDominantOver (engine truth; needs strictly more)
     # Domination: who holds their original capital?
     capitals_held: dict[str, bool] = field(
         default_factory=dict
@@ -807,6 +811,9 @@ class TestTradeResult:
     proposed: list[TestTradeItem] = field(default_factory=list)
     counter: list[TestTradeItem] = field(default_factory=list)
     rejected: bool = False
+    ai_action: str = (
+        ""  # DealProposalAction name of the AI's reply, e.g. ADJUSTED / EQUALIZE_FAILED
+    )
 
 
 @dataclass

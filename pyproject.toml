@@ -17,7 +17,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "mcp>=1.20",
+    "mcp>=1.20,<2",  # 2.x renamed FastMCP → MCPServer; server imports mcp.server.fastmcp
     "fastapi[standard]>=0.128",
     "anthropic>=0.84.0",
 ]
@@ -83,6 +83,7 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "lupa>=2.0",  # runs generated Lua against a mocked game API in tests
     "matplotlib>=3.10.8",
     "pytest>=8.0",
 ]

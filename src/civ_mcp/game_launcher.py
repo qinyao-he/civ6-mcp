@@ -2348,6 +2348,16 @@ async def restart_and_load(save_name: str | None = None) -> str:
     This is the recommended tool for recovering from game hangs.
     Takes 60-120 seconds total.
     """
+    # The reload step needs the GUI deps. Check before killing: without them
+    # the relaunched game sits at the main menu and nobody can load the save.
+    try:
+        _require_gui_deps()
+    except (RuntimeError, NotImplementedError) as e:
+        return (
+            f"ABORTED: game not killed — {e}. "
+            f"Use load_game_save({save_name!r}) to reload in-game instead."
+        )
+
     results = []
 
     # Dismiss crash dialogs before kill — they block the process from exiting

@@ -92,6 +92,8 @@ class GameState:
                     self._run_aborted = False
                     self._advisor_calls_this_turn = 0
                     self._advisor_budget_warning = None
+                    self._high_water_turn = 0
+                    self.reset_end_turn_state()
                 self._game_identity = new_id
                 return self._game_identity
         return ("unknown", 0)
@@ -356,26 +358,40 @@ class GameState:
             try:
                 followup_str = _format_attack_followup(followup, local_id)
                 city_def = _extract_city_defense(followup)
+                is_city = "target:DISTRICT" in result
 
-                # Check if target was eliminated (no enemy units on tile)
-                enemy_units = [
-                    l
-                    for l in followup
-                    if l.startswith("UNIT|") and f"owner:{local_id}" not in l
-                ]
-                eliminated = not enemy_units
+                if is_city:
+                    # The district is the target: eliminated means captured,
+                    # and the city's own HP (not the garrison unit's) is post HP.
+                    eliminated = any(
+                        l.startswith("CITY_DEF|") and l.endswith(f"|owner:{local_id}")
+                        for l in followup
+                    )
+                    post_hp = city_def[2] if city_def else None
+                else:
+                    # Check if target was eliminated (no enemy units on tile)
+                    enemy_units = [
+                        l
+                        for l in followup
+                        if l.startswith("UNIT|") and f"owner:{local_id}" not in l
+                    ]
+                    eliminated = not enemy_units
+                    post_hp = _extract_post_hp(followup, local_id)
 
                 # Build damage report from estimate (authoritative) or followup
-                post_hp = _extract_post_hp(followup, local_id)
                 damage_info = ""
-                if eliminated and pre_hp is not None:
+                if is_city and eliminated:
+                    damage_info = "|city captured"
+                    followup_str = "City captured — resolve with city_action keep/raze"
+                elif eliminated and pre_hp is not None:
                     damage_info = f"|damage dealt:{pre_hp} (killed)"
                     followup_str = "Target eliminated"
                 elif pre_hp is not None and post_hp is not None and post_hp < pre_hp:
                     # Followup reflects real change (can happen for city attacks)
                     damage_info = f"|damage dealt:{pre_hp - post_hp}"
-                elif est_dmg and est_dmg > 0 and pre_hp is not None:
-                    # Followup stale — use estimate as best available
+                elif est_dmg and est_dmg > 0 and pre_hp is not None and not is_city:
+                    # Followup stale — use estimate as best available.
+                    # Skipped for cities: the estimate models the garrison unit.
                     capped_dmg = min(est_dmg, pre_hp)
                     est_post = pre_hp - capped_dmg
                     damage_info = f"|est damage dealt:~{capped_dmg}"
@@ -393,6 +409,11 @@ class GameState:
                 result += damage_info + "\n  Post-combat: " + followup_str
             except Exception as e:
                 log.debug("Attack followup formatting failed: %s", e)
+        if "target:DISTRICT" in result and estimate_str:
+            estimate_str = (
+                "(Estimate below models the garrison unit, not the city's own"
+                " HP — treat it as a rough guide.)\n" + estimate_str
+            )
         return estimate_str + result
 
     async def city_attack(self, city_id: int, target_x: int, target_y: int) -> str:
@@ -615,8 +636,14 @@ class GameState:
                     return f"PRODUCING|{item_name}|{turns} (bypassed stale CanStartOperation)"
                 else:
                     hint = ""
+                    reasons = ""
+                    for ml in lines:
+                        if "|REASONS:" in ml:
+                            reasons = ml.split("|REASONS:", 1)[1].strip()
+                    if reasons:
+                        hint += f" Reason: {reasons}."
                     if itype == "DISTRICT":
-                        hint = f" Tried ({target_x},{target_y})."
+                        hint += f" Tried ({target_x},{target_y})."
                         try:
                             placements = await self.get_district_advisor(
                                 city_id, item_name
@@ -636,16 +663,17 @@ class GameState:
                         for ml in lines:
                             if "PILLAGED:" in ml:
                                 pillaged_dists = ml.split("PILLAGED:", 1)[1]
+                                pillaged_dists = pillaged_dists.split("|REASONS:")[0]
                                 break
                         if pillaged_dists:
-                            hint = (
+                            hint += (
                                 f" Prerequisite district is pillaged:"
                                 f" {pillaged_dists}. Repair it first via"
                                 " set_city_production(city_id, 'DISTRICT',"
                                 " 'DISTRICT_NAME', x, y) — use get_cities"
                                 " to find district coordinates."
                             )
-                        else:
+                        elif not reasons:
                             bld_info = item_name.replace("BUILDING_", "")
                             hint = (
                                 f" Hint: {bld_info} may require a completed"
@@ -828,19 +856,39 @@ class GameState:
                 offer_items=[{"type": "AGREEMENT", "subtype": "OPEN_BORDERS"}],
                 request_items=[{"type": "AGREEMENT", "subtype": "OPEN_BORDERS"}],
             )
-        is_war = action.upper().endswith("_WAR") and action.upper().startswith(
-            "DECLARE_"
+        act = action.upper()
+        is_war = act.endswith("_WAR") and act.startswith("DECLARE_")
+        lines = await self.conn.execute_write(
+            lq.build_send_diplo_action(other_player_id, act)
         )
-        lua = lq.build_send_diplo_action(other_player_id, action.upper())
-        lines = await self.conn.execute_write(lua)
-        result = _action_result(lines)
+        if not any(l.startswith("OK:REQUESTED") for l in lines):
+            return _action_result(lines)
+        base = _tag_int(lines, "BASE|")
+        pre = _diplo_state(lines)
 
-        if is_war and not result.startswith("ERR:"):
-            # War session left open for ~8s so the leader animation plays.
-            # Background task will close session + dismiss DiplomacyActionView.
+        # The AI answers on a later frame — poll in separate round-trips.
+        def _decided(ls: list[str]) -> bool:
+            post = _diplo_state(ls)
+            return any(l.startswith("STMT|") for l in ls) or (
+                post is not None and post != pre
+            )
+
+        poll_lua = lq.build_diplo_action_poll(other_player_id, base)
+        poll = await self._poll_lines(poll_lua, _decided, tries=20)
+        stmt = next((l for l in poll if l.startswith("STMT|")), "")
+        post = _diplo_state(poll)
+
+        if is_war and post and post[4]:
+            # Session left open ~8s so the leader animation plays, then dismissed.
             asyncio.create_task(self._cleanup_war_diplomacy(other_player_id))
+            return f"WAR_DECLARED|{act} on player {other_player_id} — now at war"
 
-        return result
+        # Human-initiated replies only offer CHOICE_EXIT -> close, then re-check
+        # (state commits on the frame after CloseSession, see a03451d).
+        await self.conn.execute_write(lq.build_end_session(other_player_id))
+        await asyncio.sleep(0.3)
+        post = _diplo_state(await self.conn.execute_write(poll_lua)) or post
+        return _diplo_action_verdict(act, other_player_id, pre, post, stmt)
 
     async def _cleanup_war_diplomacy(self, other_player_id: int) -> None:
         """Background: dismiss war declaration diplomacy view after animation.
@@ -861,7 +909,7 @@ class GameState:
             await asyncio.sleep(1)
 
             # Phase 2: force-dismiss the OVERVIEW_MODE view
-            lua2 = lq.build_war_dismiss_view()
+            lua2 = lq.build_dismiss_diplomacy_view()
             await self.conn.execute_write(lua2)
         except Exception as e:
             log.warning("War diplomacy cleanup failed: %s", e)
@@ -885,30 +933,105 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
+    async def _poll_lines(
+        self, lua: str, done, tries: int = 20, delay: float = 0.25
+    ) -> list[str]:
+        """Re-run a read-only probe in separate round-trips until done(lines)."""
+        lines: list[str] = []
+        for _ in range(tries):
+            await asyncio.sleep(delay)
+            lines = await self.conn.execute_write(lua)
+            if done(lines):
+                break
+        return lines
+
+    async def _dismiss_diplo_ui(self) -> None:
+        # After CloseSession a session WE opened leaves DiplomacyActionView in
+        # OVERVIEW_MODE, still holding its engine lock (UI.ReferenceCurrentEvent).
+        # Only its own Close() releases that lock; hiding the view instead made
+        # OnLocalPlayerTurnEnd skip the close and stalled the next turn (T157/T158).
+        try:
+            await self.conn.execute_write(lq.build_dismiss_diplomacy_view())
+        except Exception:
+            pass
+
+    async def _run_deal(
+        self,
+        other_player_id: int,
+        offer_items: list[dict],
+        request_items: list[dict],
+        action: str,
+    ) -> tuple[list[str], str, str | None]:
+        """Open a MAKE_DEAL session, send the deal, wait for the AI's reply.
+
+        Returns (lines, ai_action, error).  Every step that depends on the
+        engine (session open, AI reply) is observed in a LATER round-trip.
+        Caller must always run _end_deal afterwards.
+        """
+        begin = await self.conn.execute_write(lq.build_deal_begin(other_player_id))
+        if not any(l.startswith("OK:SESSION_REQUESTED") for l in begin):
+            return begin, "", _action_result(begin)
+        stale = _tag_int(begin, "STALE|", -1)
+
+        def _opened(ls: list[str]) -> bool:
+            sid = _tag_int(ls, "SESSION|", -1)
+            return sid >= 0 and sid != stale
+
+        chk = await self._poll_lines(
+            lq.build_session_open_check(other_player_id), _opened, tries=12
+        )
+        if not _opened(chk):
+            return (
+                begin,
+                "",
+                (
+                    "Error: SESSION_NOT_OPENED|Trade session did not open (another "
+                    "diplomacy session may be active — check get_pending_diplomacy)"
+                ),
+            )
+        sent = await self.conn.execute_write(
+            lq.build_deal_send(other_player_id, offer_items, request_items, action)
+        )
+        if not any(l.startswith("OK:SENT") for l in sent):
+            return begin + sent, "", _action_result(sent)
+        resp_lines = await self._poll_lines(
+            lq.build_deal_response_check(other_player_id, _tag_int(sent, "BASE|")),
+            lambda ls: "RESP|NONE" not in ls,
+            tries=20,
+        )
+        resp = next(
+            (l.split("|", 1)[1] for l in resp_lines if l.startswith("RESP|")), "NONE"
+        )
+        return begin + sent, resp, None
+
+    async def _end_deal(self, other_player_id: int) -> None:
+        try:
+            await self.conn.execute_write(lq.build_deal_cleanup(other_player_id))
+            await asyncio.sleep(0.3)
+            await self._dismiss_diplo_ui()
+        except Exception:
+            log.warning("Deal cleanup failed for player %d", other_player_id)
+
     async def propose_trade(
         self,
         other_player_id: int,
         offer_items: list[dict],
         request_items: list[dict],
     ) -> str:
-        lua = lq.build_propose_trade(other_player_id, offer_items, request_items)
-        lines = await self.conn.execute_write(lua)
-        result = _action_result(lines)
-        # Dismiss diplomacy UI left open by the trade session.
-        # After CloseSession, the game transitions DiplomacyActionView to
-        # OVERVIEW_MODE (intel screen). Need a brief delay for the C++ UI
-        # state machine to settle, then dismiss it in a separate call.
-        await asyncio.sleep(0.3)
         try:
-            await self.conn.execute_write(
-                'pcall(function() ContextPtr:LookUpControl("/InGame/DiplomacyActionView"):SetHide(true) end) '
-                "pcall(function() Events.HideLeaderScreen() end) "
-                "LuaEvents.DiplomacyActionView_ShowIngameUI() "
-                f'print("{lq.SENTINEL}")'
+            _, resp, err = await self._run_deal(
+                other_player_id, offer_items, request_items, "INSPECT"
             )
-        except Exception:
-            pass
-        return result
+            if err:
+                return err
+            lines = await self.conn.execute_write(
+                lq.build_deal_accept(other_player_id, resp)
+            )
+            if any(l.startswith("OK:ACCEPTED") for l in lines):
+                await asyncio.sleep(0.5)  # let the engine enact before we close
+            return _action_result(lines)
+        finally:
+            await self._end_deal(other_player_id)
 
     async def test_trade(
         self,
@@ -916,10 +1039,22 @@ class GameState:
         offer_items: list[dict],
         request_items: list[dict],
     ) -> str:
-        lua = lq.build_test_trade(other_player_id, offer_items, request_items)
-        lines = await self.conn.execute_write(lua)
-        result = lq.parse_test_trade_response(lines)
-        return narrate_test_trade(result)
+        try:
+            lines, resp, err = await self._run_deal(
+                other_player_id, offer_items, request_items, "EQUALIZE"
+            )
+            if err:
+                return err
+            lines.append(f"AI_ACTION|{resp}")
+            if resp in ("ADJUSTED", "ACCEPTED", "PROPOSED"):
+                lines += await self.conn.execute_write(
+                    lq.build_deal_read_counter(other_player_id)
+                )
+            else:
+                lines += ["AI_COUNTER", "REJECTED"]
+        finally:
+            await self._end_deal(other_player_id)
+        return narrate_test_trade(lq.parse_test_trade_response(lines))
 
     async def propose_peace(self, other_player_id: int) -> str:
         lua = lq.build_propose_peace(other_player_id)
@@ -1471,8 +1606,24 @@ class GameState:
         events: list[lq.TurnEvent] = []
 
         # --- Unit events ---
+        # An upgrade replaces the unit with a new ID on the same tile — not a kill.
+        new_by_tile = {
+            (u.x, u.y): u for uid, u in after.units.items() if uid not in before.units
+        }
+        replaced: set[int] = set()
         for uid, ub in before.units.items():
             if uid not in after.units:
+                ua = new_by_tile.get((ub.x, ub.y))
+                if ua is not None:
+                    replaced.add(ua.unit_id)
+                    events.append(
+                        lq.TurnEvent(
+                            priority=3,
+                            category="unit",
+                            message=f"Your {ub.name} ({ub.unit_type}) at ({ub.x},{ub.y}) was replaced by {ua.name} ({ua.unit_type}).",
+                        )
+                    )
+                    continue
                 events.append(
                     lq.TurnEvent(
                         priority=1,
@@ -1501,7 +1652,7 @@ class GameState:
                     )
 
         for uid, ua in after.units.items():
-            if uid not in before.units:
+            if uid not in before.units and uid not in replaced:
                 events.append(
                     lq.TurnEvent(
                         priority=3,
@@ -1539,11 +1690,19 @@ class GameState:
                         now = "nothing"
                     elif now == "CORRUPTED_QUEUE":
                         now = "nothing (queue invalidated — set new production)"
+                    # A unit item only "finished" if such a unit appeared; else
+                    # the queue was swapped (e.g. Slinger -> Archer on Archery).
+                    finished = not cb.currently_building.startswith("UNIT_") or any(
+                        u.unit_type == cb.currently_building
+                        for uid, u in after.units.items()
+                        if uid not in before.units
+                    )
+                    verb = "finished building" if finished else "stopped building"
                     events.append(
                         lq.TurnEvent(
-                            priority=2,
+                            priority=2 if finished else 3,
                             category="city",
-                            message=f"{ca.name} finished building {cb.currently_building}. Now: {now}.",
+                            message=f"{ca.name} {verb} {cb.currently_building}. Now: {now}.",
                         )
                     )
 
@@ -1664,6 +1823,12 @@ class GameState:
     # Turn management
     # ------------------------------------------------------------------
 
+    def reset_end_turn_state(self) -> None:
+        """Forget any in-flight end-turn request (after a load or game change)."""
+        self._pending_end_turn = False
+        self._pending_end_turn_from = None
+        self._end_turn_blocked = False
+
     async def end_turn(self) -> str:
         """End the turn with snapshot-diff event detection."""
         from civ_mcp.end_turn import execute_end_turn
@@ -1690,6 +1855,7 @@ class GameState:
         result = await load_save(self.conn, save_index)
         if not result.startswith(("Error", "ERR", "FAILED")):
             self._record_save_load(f"index:{save_index}")
+            self.reset_end_turn_state()
         return result
 
     async def load_game_save(self, save_name: str) -> str:
@@ -1699,6 +1865,7 @@ class GameState:
         result = await load_game_save(self.conn, save_name)
         if not result.startswith(("Error", "ERR", "FAILED")):
             self._record_save_load(save_name)
+            self.reset_end_turn_state()
         return result
 
     def _record_save_load(self, save_name: str) -> None:
@@ -1717,6 +1884,65 @@ class GameState:
         from civ_mcp.game_lifecycle import execute_lua
 
         return await execute_lua(self.conn, code, context)
+
+
+def _tag_int(lines: list[str], tag: str, default: int = 0) -> int:
+    """Integer after ``tag`` on the first line starting with it."""
+    for line in lines:
+        if line.startswith(tag):
+            try:
+                return int(float(line[len(tag) :].split("|")[0]))
+            except ValueError:
+                break
+    return default
+
+
+def _diplo_state(lines: list[str]) -> tuple[int, ...] | None:
+    """STATE|gold|delegation|embassy|aiStateIdx|atWar -> tuple of ints."""
+    for line in lines:
+        if line.startswith("STATE|"):
+            try:
+                return tuple(int(float(x)) for x in line.split("|")[1:6])
+            except ValueError:
+                return None
+    return None
+
+
+def _diplo_action_verdict(
+    act: str,
+    pid: int,
+    pre: tuple[int, ...] | None,
+    post: tuple[int, ...] | None,
+    stmt: str,
+) -> str:
+    """Report what actually changed — never claim success without evidence."""
+    refused = "AI_REFUSE_DEAL" in stmt
+    if pre is None or post is None:
+        return (
+            f"UNCONFIRMED|{act} requested; could not read state — check get_diplomacy"
+        )
+    checks = {
+        "DIPLOMATIC_DELEGATION": (post[1] and not pre[1], "delegation accepted"),
+        "RESIDENT_EMBASSY": (post[2] and not pre[2], "embassy accepted"),
+        "DECLARE_FRIENDSHIP": (post[3] == 1, "friendship declared"),
+        "DENOUNCE": (post[3] == 5, "denounced"),
+    }
+    if act.startswith("DECLARE_") and act.endswith("_WAR"):
+        ok, what = bool(post[4]), "war declared"
+    else:
+        ok, what = checks.get(act, (bool(stmt), "sent"))
+    cost = pre[0] - post[0]
+    cost_str = f" (cost {cost} gold)" if cost > 0 else ""
+    if ok:
+        return f"ACCEPTED|Player {pid}: {what}{cost_str}"
+    if refused:
+        return f"REJECTED|Player {pid} refused {act}"
+    if not stmt:
+        return (
+            f"UNCONFIRMED|No reply to {act} from player {pid} within 5s and no state "
+            "change — check get_pending_diplomacy / get_diplomacy"
+        )
+    return f"REJECTED|{act} to player {pid} had no effect (AI reply: {stmt[5:]})"
 
 
 def _action_result(lines: list[str]) -> str:

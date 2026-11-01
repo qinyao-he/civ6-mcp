@@ -195,16 +195,19 @@ end
 if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true) then
     {_bail("ERR:CANNOT_MOVE|Unit cannot move (invalid state)")}
 end
--- Pre-check: stacking conflict at target tile
+-- Pre-check: stacking conflict at target tile. One unit per formation class
+-- (land combat / civilian / support / naval) may share a tile; Stackable
+-- units (aircraft) are exempt.
 local unitInfo = GameInfo.Units[unit:GetType()]
-local isCivilian = (unitInfo and unitInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
+local myClass = unitInfo and unitInfo.FormationClass or ""
+local myStackable = unitInfo and unitInfo.Stackable or false
 local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
+if tgtUnits and not myStackable then
     for other in tgtUnits:Units() do
         if other:GetOwner() == me then
             local otherInfo = GameInfo.Units[other:GetType()]
-            local otherCivilian = (otherInfo and otherInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
-            if isCivilian == otherCivilian then
+            local otherClass = otherInfo and otherInfo.FormationClass or ""
+            if otherClass == myClass and not (otherInfo and otherInfo.Stackable) then
                 local otherName = otherInfo and otherInfo.UnitType or "unit"
                 {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
             end
@@ -215,16 +218,26 @@ local fromX, fromY = unit:GetX(), unit:GetY()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
 params[UnitOperationTypes.PARAM_Y] = {target_y}
--- Add ATTACK modifier if hostile unit on target tile (needed for civilian capture)
+-- Add ATTACK modifier if hostile unit on target tile (needed for civilian capture).
+-- Units of players we are at peace with are not hostile.
 local hasHostile = false
 if tgtUnits then
+    local pDiplo = Players[me]:GetDiplomacy()
     for other in tgtUnits:Units() do
-        if other:GetOwner() ~= me then hasHostile = true end
+        local o = other:GetOwner()
+        if o ~= me and (o == 63 or pDiplo:IsAtWarWith(o)) then hasHostile = true end
     end
 end
-if hasHostile then
-    params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
+local mods = 0
+if hasHostile then mods = mods + UnitOperationMoveModifiers.ATTACK end
+-- Like the game's own right-click move: let the pathfinder accept a fogged /
+-- unexplored destination instead of rejecting the whole move.
+local revealed = true
+pcall(function() revealed = PlayersVisibility[me]:IsRevealed({target_x}, {target_y}) end)
+if not revealed then
+    mods = mods + (UnitOperationMoveModifiers.MOVE_IGNORE_UNEXPLORED_DESTINATION or 0)
 end
+if mods ~= 0 then params[UnitOperationTypes.PARAM_MODIFIERS] = mods end
 UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params)
 local tag = hasHostile and "OK:CAPTURE_MOVE|" or "OK:MOVING_TO|"
 print(tag .. {target_x} .. "," .. {target_y} .. "|from:" .. fromX .. "," .. fromY)
@@ -302,11 +315,33 @@ def build_attack_unit(unit_index: int, target_x: int, target_y: int) -> str:
 {_lua_get_unit(unit_index)}
 local ux, uy = unit:GetX(), unit:GetY()
 local dist = Map.GetPlotDistance(ux, uy, {target_x}, {target_y})
--- Find hostile unit on target tile (prefer military over civilian)
+-- A defended district (city center, encampment) is the combatant on its tile:
+-- attacks hit the district, a garrison unit only adds strength. This also
+-- lets undefended cities be attacked/captured.
 local enemy = nil
 local enemyName = "unknown"
+local cityHP, cityMaxHP = nil, nil
+pcall(function()
+    local d = CityManager.GetDistrictAt({target_x}, {target_y})
+    if d and d:GetOwner() ~= me then
+        local gMax = d:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON) or 0
+        if gMax > 0 then
+            enemy = d
+            cityMaxHP = gMax
+            cityHP = gMax - (d:GetDamage(DefenseTypes.DISTRICT_GARRISON) or 0)
+            -- "DISTRICT_" prefix marks a district target for the Python side
+            enemyName = "DISTRICT"
+            pcall(function()
+                local dInfo = GameInfo.Districts[d:GetType()]
+                if dInfo then enemyName = dInfo.DistrictType end
+                local c = d:GetCity()
+                if c then enemyName = enemyName .. " of " .. Locale.Lookup(c:GetName()) end
+            end)
+        end
+    end
+end)
 local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
+if enemy == nil and tgtUnits then
     local fallback = nil
     local fallbackName = "unknown"
     for other in tgtUnits:Units() do
@@ -339,8 +374,13 @@ if enemyOwner ~= 63 then
         {_bail_lua('"ERR:NOT_AT_WAR|Cannot attack " .. enemyName .. " — you are at peace with " .. ownerName .. ". Declare war first or target a different unit."')}
     end
 end
-local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
-local enemyMaxHP = enemy:GetMaxDamage()
+local enemyHP, enemyMaxHP
+if cityHP then
+    enemyHP, enemyMaxHP = cityHP, cityMaxHP
+else
+    enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
+    enemyMaxHP = enemy:GetMaxDamage()
+end
 local myHP = unit:GetMaxDamage() - unit:GetDamage()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
@@ -415,11 +455,18 @@ else
     local enemyAfterHP = 0
     local enemyAlive = false
     local ok2, _ = pcall(function()
+        if cityHP then
+            local d = enemy:GetDamage(DefenseTypes.DISTRICT_GARRISON)
+            if d ~= nil and enemy:GetOwner() ~= me then enemyAfterHP = cityMaxHP - d; enemyAlive = true end
+            return
+        end
         local d = enemy:GetDamage()
         if d ~= nil then enemyAfterHP = enemy:GetMaxDamage() - d; enemyAlive = true end
     end)
     local report = "OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})"
-    if enemyAlive then
+    if cityHP and not enemyAlive then
+        report = report .. "|enemy HP:" .. enemyHP .. " -> CAPTURED"
+    elseif enemyAlive then
         report = report .. "|enemy HP:" .. enemyHP .. " -> " .. enemyAfterHP .. "/" .. enemyMaxHP
     else
         report = report .. "|enemy HP:" .. enemyHP .. " -> KILLED"
@@ -466,7 +513,7 @@ for i = 0, 63 do
                                 local gMax = d:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON) or 0
                                 local gHP = gMax - (d:GetDamage(DefenseTypes.DISTRICT_GARRISON) or 0)
                                 if wMax > 0 or gMax > 0 then
-                                    print("CITY_DEF|wall:" .. wHP .. "/" .. wMax .. "|garrison:" .. gHP .. "/" .. gMax)
+                                    print("CITY_DEF|wall:" .. wHP .. "/" .. wMax .. "|garrison:" .. gHP .. "/" .. gMax .. "|owner:" .. i)
                                 end
                             end)
                             break
@@ -815,8 +862,13 @@ else
     if sleepOp and UnitManager.CanStartOperation(unit, sleepOp.Hash, nil, true) then
         UnitManager.RequestOperation(unit, sleepOp.Hash)
         print("OK:SLEEPING")
+    elseif UnitManager.CanStartOperation(unit, UnitOperationTypes.ALERT, nil, true) then
+        UnitManager.RequestOperation(unit, UnitOperationTypes.ALERT, {{}})
+        print("OK:ALERT")
+    elseif unit:GetMovesRemaining() <= 0 then
+        {_bail("ERR:CANNOT_FORTIFY|Unit has no moves left this turn (e.g. just upgraded or moved). Use skip now and fortify next turn.")}
     else
-        {_bail("ERR:CANNOT_FORTIFY|Unit cannot fortify or sleep")}
+        {_bail("ERR:CANNOT_FORTIFY|Unit cannot fortify, sleep or alert")}
     end
 end
 print("{SENTINEL}")
@@ -1753,6 +1805,23 @@ def build_builder_tasks_query() -> str:
     return """
 local me = Game.GetLocalPlayer()
 local pCities = Players[me]:GetCities()
+local pRes = Players[me]:GetResources()
+local pTechs = Players[me]:GetTechs()
+local pCulture = Players[me]:GetCulture()
+-- True when the player has the tech/civic an improvement needs
+local function impUnlocked(impType)
+    local info = GameInfo.Improvements[impType]
+    if info == nil then return false end
+    if info.PrereqTech then
+        local t = GameInfo.Technologies[info.PrereqTech]
+        if t and not pTechs:HasTech(t.Index) then return false end
+    end
+    if info.PrereqCivic then
+        local c = GameInfo.Civics[info.PrereqCivic]
+        if c and not pCulture:HasCivic(c.Index) then return false end
+    end
+    return true
+end
 
 -- Gather all builders with charges
 local builders = {}
@@ -1819,6 +1888,11 @@ for _, city in pCities:Members() do
                 local distIdx = plot:GetDistrictType()
                 local impIdx = plot:GetImprovementType()
                 local resIdx = plot:GetResourceType()
+                -- Unrevealed resources (e.g. Coal before Industrialization) look like
+                -- plain terrain to the player (PlotToolTip.lua:316)
+                if resIdx >= 0 and not pRes:IsResourceVisible(GameInfo.Resources[resIdx].Hash) then
+                    resIdx = -1
+                end
 
                 -- Skip tiles with districts
                 if distIdx < 0 then
@@ -1850,14 +1924,8 @@ for _, city in pCities:Members() do
                             -- Find valid improvement via resource lookup table
                             local validImp = resImpMap[resInfo.ResourceType] or "UNKNOWN"
                             -- Check tech prerequisite
-                            if validImp ~= "UNKNOWN" then
-                                local impInfo = GameInfo.Improvements[validImp]
-                                if impInfo and impInfo.PrereqTech then
-                                    local techInfo = GameInfo.Technologies[impInfo.PrereqTech]
-                                    if techInfo and not Players[me]:GetTechs():HasTech(techInfo.Index) then
-                                        validImp = validImp .. "_LOCKED"
-                                    end
-                                end
+                            if validImp ~= "UNKNOWN" and not impUnlocked(validImp) then
+                                validImp = validImp .. "_LOCKED"
                             end
                             -- Find nearest builder
                             local nearId, nearDist = -1, 999
@@ -1895,6 +1963,8 @@ for _, city in pCities:Members() do
                         else
                             bestImp = "IMPROVEMENT_FARM"
                         end
+                        -- Mine needs Mining, Lumber Mill needs Machinery (Improvements.xml:39,45)
+                        if bestImp and not impUnlocked(bestImp) then bestImp = nil end
                         if bestImp then
                             local nearId, nearDist = -1, 999
                             for _, b in ipairs(builders) do

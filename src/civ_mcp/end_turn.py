@@ -75,9 +75,8 @@ async def _check_mid_turn_diplomacy(
                         break
                 if advanced:
                     return None, True  # turn advanced, caller handles snapshot
-                # Original ACTION_ENDTURN was consumed — next call must re-send
-                gs._pending_end_turn = False
-                gs._pending_end_turn_from = None
+                # Keep the in-flight marker: the next call reconciles it with
+                # the live turn (re-sends only if our turn is active again).
                 return (
                     f"WAR DECLARED by {war_msg}! Session dismissed.\n"
                     f"Turn did not advance — call end_turn again.\n"
@@ -135,6 +134,54 @@ async def _get_turn_number(gs: GameState) -> int | None:
     except (LuaError, ValueError, IndexError):
         pass
     return None
+
+
+async def _local_turn_active(gs: GameState) -> bool | None:
+    """Whether the local player's turn is active (no ACTION_ENDTURN in flight).
+
+    GameCore-only, so it is safe while AI civs are processing.  None if unknown.
+    """
+    try:
+        lines = await gs.conn.execute_read(
+            "print(tostring(Players[Game.GetLocalPlayer()]:IsTurnActive())); "
+            'print("---END---")'
+        )
+        if lines:
+            return lines[0] == "true"
+    except (LuaError, IndexError):
+        pass
+    return None
+
+
+async def _refused_end_turn_message(gs: GameState, turn: int | None) -> str | None:
+    """Blocker report if a sent ACTION_ENDTURN was refused by the engine, else None.
+
+    Our turn still being active after the request means the engine refused it
+    (a blocker the pre-check missed).  AI civs are not processing then, so the
+    InGame blocker query is safe.
+    """
+    if turn is None or not await _local_turn_active(gs):
+        return None
+    try:
+        blockers = lq.parse_end_turn_blocking(
+            await gs.conn.execute_write(lq.build_end_turn_blocking_query())
+        )
+    except Exception:
+        log.debug("Refused end-turn blocker query failed", exc_info=True)
+        return None
+    # Our turn may simply have come round again (AI finished in between).
+    if not blockers or await _get_turn_number(gs) != turn:
+        return None
+    gs._pending_end_turn = False
+    gs._pending_end_turn_from = None
+    lines_out = [f"Cannot end turn (turn {turn}) — the game refused it. Resolve:"]
+    for bt, bm in blockers:
+        display = bt.replace("ENDTURN_BLOCKING_", "").replace("_", " ").title()
+        hint = lq.BLOCKING_TOOL_MAP.get(bt, "Resolve the blocking notification")
+        lines_out.append(
+            f"  - {display}" + (f" ({bm})" if bm else "") + f"  ->  {hint}"
+        )
+    return "\n".join(lines_out)
 
 
 async def _check_victory_proximity(gs: GameState) -> list[lq.TurnEvent]:
@@ -522,6 +569,23 @@ async def execute_end_turn(gs: GameState) -> str:
     # (e.g. game auto-ends turn when skip_remaining_units finishes all moves)
     turn_at_entry = await _get_turn_number(gs)
 
+    # Reconcile the "ACTION_ENDTURN in flight" marker with the live engine.  It
+    # is only meaningful while the game is still on the turn it was sent from
+    # with our turn inactive (AI processing / paused on diplomacy), or exactly
+    # one turn later (the request completed but was never reported, e.g. after
+    # a "Turn paused" return or a client-side timeout).  A refused or consumed
+    # request, a reload or a manual run_lua ACTION_ENDTURN make it stale, and
+    # acting on it reports a phantom advance without ending the current turn.
+    resuming = False
+    if gs._pending_end_turn:
+        sent_from = gs._pending_end_turn_from
+        if turn_at_entry is not None and sent_from is not None:
+            if turn_at_entry == sent_from + 1:
+                resuming = True
+            elif turn_at_entry != sent_from or await _local_turn_active(gs):
+                gs._pending_end_turn = False
+                gs._pending_end_turn_from = None
+
     # 1. Diplomacy sessions block turn advancement
     sessions = await gs.get_diplomacy_sessions()
     if sessions:
@@ -545,6 +609,17 @@ async def execute_end_turn(gs: GameState) -> str:
     except Exception:
         log.debug("Pending deal check failed", exc_info=True)
 
+    # 1c. Drop leftover deal state (our pending/outgoing deals with civs we are
+    #     not in a session with).  AI turns have hung after trades that left a
+    #     working deal behind; clearing them before ending the turn fixed it.
+    try:
+        cleared = await gs.conn.execute_write(lq.build_clear_stale_deals())
+        for line in cleared:
+            if line.startswith("CLEARED|"):
+                log.info("Cleared stale deal state: %s", line)
+    except Exception:
+        log.debug("Stale deal sweep failed", exc_info=True)
+
     # 2. Pre-dismiss any ExclusivePopupManager popups (wonder, disaster, era)
     # that may hold engine locks blocking turn advancement.
     try:
@@ -560,7 +635,9 @@ async def execute_end_turn(gs: GameState) -> str:
     #     so we MUST register a handler BEFORE sending ACTION_ENDTURN.
     try:
         wc_status = await gs.get_world_congress()
-        if wc_status.turns_until_next <= 0 or wc_status.is_in_session:
+        if not resuming and (
+            wc_status.turns_until_next <= 0 or wc_status.is_in_session
+        ):
             n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
             # Skip gate when WC fires with 0 resolutions — nothing to vote on
             if n_res == 0 and not wc_status.is_in_session:
@@ -584,6 +661,8 @@ async def execute_end_turn(gs: GameState) -> str:
     # 3. Check ALL EndTurnBlocking notifications at once, auto-resolve soft
     #    blockers, and report remaining hard blockers in a single message.
     for _round in range(3):
+        if resuming:
+            break  # not ending a turn — just reporting the one that completed
         try:
             blocking_lines = await gs.conn.execute_write(
                 lq.build_end_turn_blocking_query()
@@ -1067,24 +1146,34 @@ async def execute_end_turn(gs: GameState) -> str:
                         turn_at_entry,
                         turn_now,
                     )
+                    # Report that advance; sending ACTION_ENDTURN now would
+                    # also end the new turn (double advance).
+                    gs._pending_end_turn = True
+                    gs._pending_end_turn_from = turn_at_entry
+                    resuming = True
                     break  # fall through to snapshot/diff flow
 
-                # Ask the game if turn can actually end despite our blockers.
+                # Proceed only if the engine itself reports no blocker (stale
+                # notifications).  UI.CanEndTurn() alone is not a blocker check:
+                # it stays true with ENDTURN_BLOCKING_UNITS / RESEARCH pending,
+                # so hard blockers fell through to ACTION_ENDTURN and a ~10 min
+                # poll (or an AI stall, see devlog game 1 T52).
                 # Safe here — we haven't started AI processing yet (pre-end-turn phase).
                 try:
                     can_end_lines = await gs.conn.execute_write(
-                        f"local can = UI.CanEndTurn(); "
+                        f"local b = NotificationManager.GetFirstEndTurnBlocking(Game.GetLocalPlayer()); "
+                        f"local can = UI.CanEndTurn() and (b == nil or b == EndTurnBlockingTypes.NO_ENDTURN_BLOCKING); "
                         f'print(can and "CAN_END" or "CANNOT_END"); '
                         f'print("{lq.SENTINEL}")'
                     )
                     if any(l == "CAN_END" for l in can_end_lines):
                         log.info(
-                            "UI.CanEndTurn()=true despite blockers %s — proceeding",
+                            "Engine reports no end-turn blocker despite stale %s — proceeding",
                             [bt for bt, _ in hard_blockers],
                         )
                         break  # fall through to end_turn request
                 except Exception:
-                    log.debug("UI.CanEndTurn check failed", exc_info=True)
+                    log.debug("End-turn blocker check failed", exc_info=True)
 
                 lines_out: list[str] = ["Cannot end turn — resolve these blockers:"]
                 for bt, bm in hard_blockers:
@@ -1124,7 +1213,7 @@ async def execute_end_turn(gs: GameState) -> str:
             snap_before = await gs._take_snapshot()
         except Exception:
             log.debug("Pre-turn snapshot failed", exc_info=True)
-            snap_before = gs._last_snapshot
+            snap_before = None  # an older snapshot would yield bogus events
 
     # Pre-turn threat scan (for fog-of-war direction tracking)
     threats_before: list[lq.ThreatInfo] = []
@@ -1134,7 +1223,9 @@ async def execute_end_turn(gs: GameState) -> str:
     except Exception:
         log.debug("Pre-turn threat scan failed", exc_info=True)
 
-    turn_before = snap_before.turn if snap_before else await _get_turn_number(gs)
+    turn_before = await _get_turn_number(gs)
+    if turn_before is None and snap_before is not None:
+        turn_before = snap_before.turn
 
     # Request end turn — but skip if a previous ACTION_ENDTURN is still in flight.
     # This prevents duplicate requests that cause turns to skip (e.g. 412 → 415).
@@ -1150,10 +1241,21 @@ async def execute_end_turn(gs: GameState) -> str:
         # The current turn_before may already be advanced if the game auto-continued.
         if gs._pending_end_turn_from is not None:
             turn_before = gs._pending_end_turn_from
+    elif await _local_turn_active(gs) is False:
+        # Our turn already ended (manual run_lua ACTION_ENDTURN, WC submit,
+        # engine auto end-turn): a second request would end the NEXT turn.
+        log.info("Local turn not active — polling without sending ACTION_ENDTURN")
+        gs._pending_end_turn = True
+        gs._pending_end_turn_from = turn_before
     else:
         await gs.conn.execute_write(lua)
         gs._pending_end_turn = True
         gs._pending_end_turn_from = turn_before
+        if snap_before is not None:
+            # A resumed call diffs against the state at the moment the turn
+            # was ended, not the start-of-turn snapshot (which would report the
+            # agent's own deletes/upgrades/queue changes as turn events).
+            gs._last_snapshot = snap_before
 
     # Poll for turn advancement using GameCore-only queries.
     # CRITICAL: Do NOT send InGame queries while AI civs are processing
@@ -1181,6 +1283,7 @@ async def execute_end_turn(gs: GameState) -> str:
         # 10 min total: AI can take several minutes on large maps with wars.
         # Quick polls early (catch fast turns), then escalate to 30s intervals.
         diplomacy_probed = False
+        refusal_checked = False
         cumulative_wait = 4.0  # Phase 1 already waited ~4s
         for delay in [
             2.0,
@@ -1250,6 +1353,13 @@ async def execute_end_turn(gs: GameState) -> str:
                             f"GAME OVER — VICTORY! You won a {vtype} victory! "
                             f"The game has ended."
                         )
+            # Refused request (blocker the pre-check missed): report it in
+            # ~10s instead of polling for ~10 minutes.
+            if not refusal_checked and cumulative_wait >= 10:
+                refusal_checked = True
+                refused = await _refused_end_turn_message(gs, turn_before)
+                if refused is not None:
+                    return refused
             # Early diplomacy probe — ONE InGame query after ~45s of silence.
             # The CRITICAL constraint (Games 1-5) was about REPEATED InGame
             # queries in a tight loop. A single probe after 45s is safe: if
@@ -1264,6 +1374,7 @@ async def execute_end_turn(gs: GameState) -> str:
                     return diplo_msg
                 if diplo_advanced:
                     advanced = True
+                    turn_after = await _get_turn_number(gs)
                     break
 
     # Phase 3: After ~5 min, now safe to check InGame state.
@@ -1280,6 +1391,7 @@ async def execute_end_turn(gs: GameState) -> str:
             return diplo_msg
         if diplo_advanced:
             advanced = True
+            turn_after = await _get_turn_number(gs)
 
     if not advanced:
         # Check for incoming trade deals
@@ -1299,7 +1411,10 @@ async def execute_end_turn(gs: GameState) -> str:
             dismissed = await gs.dismiss_popup()
             if "Dismissed" in dismissed:
                 log.info("Post-timeout popup dismissed: %s", dismissed)
-                await gs.conn.execute_write(lua)
+                # Re-send only if our turn is still active (the request was
+                # refused); otherwise it would end the next turn as well.
+                if await _local_turn_active(gs) is not False:
+                    await gs.conn.execute_write(lua)
                 for _ in range(5):
                     await asyncio.sleep(2.0)
                     turn_after = await _get_turn_number(gs)
@@ -1364,9 +1479,9 @@ async def execute_end_turn(gs: GameState) -> str:
                 details.append(f"Blocker: {display}" + (f" ({bm})" if bm else ""))
         except Exception:
             pass
-        # Turn didn't advance — clear the pending flag so next call re-sends
-        gs._pending_end_turn = False
-        gs._pending_end_turn_from = None
+        # Turn didn't advance.  Keep the in-flight marker: an open diplomacy
+        # session means the request is paused, not consumed — the next call
+        # reconciles it with the live turn instead of blindly re-sending.
         if details:
             # Before returning blocker, check if game actually ended —
             # victory can trigger during AI processing while blockers coexist
@@ -1406,7 +1521,10 @@ async def execute_end_turn(gs: GameState) -> str:
     gs._pending_end_turn = False
     gs._pending_end_turn_from = None
 
-    # Turn regression detection — catch accidental wrong-save loads
+    # Turn regression detection — catch accidental wrong-save loads.
+    # One-shot: warn, then adopt the new baseline so the rest of the turn
+    # (snapshot, events, warnings) and later turns proceed normally.
+    regression_warning: str | None = None
     if turn_after is not None and gs._high_water_turn > 0:
         if turn_after < gs._high_water_turn - 1:
             from .autosave import get_autosave_for_turn
@@ -1417,12 +1535,13 @@ async def execute_end_turn(gs: GameState) -> str:
                 gs._high_water_turn,
                 turn_after,
             )
-            return (
+            regression_warning = (
                 f"CRITICAL: Turn regressed from {gs._high_water_turn} to {turn_after}. "
                 f"You may have loaded the wrong save file. "
                 f"Your most recent MCP autosave is {latest_autosave}. "
                 f'Use load_game_save("{latest_autosave}") to recover.'
             )
+            gs._high_water_turn = 0  # re-baseline: the max() below adopts turn_after
     if turn_after is not None:
         # Reset per-turn counters only on TRUE advance. Blocker turns have
         # turn_after == turn_before, so the counter must NOT reset — this
@@ -1464,7 +1583,12 @@ async def execute_end_turn(gs: GameState) -> str:
     # We rely on the game's own AutoSave_NNNN instead.
     from .autosave import saves_work_on_this_platform
 
-    if turn_after is not None and saves_work_on_this_platform():
+    # Skip on a regression turn so a wrong save can't rotate out good autosaves.
+    if (
+        turn_after is not None
+        and regression_warning is None
+        and saves_work_on_this_platform()
+    ):
         try:
             await save_game(gs.conn, f"0_MCP_{turn_after:04d}")
             cleanup_old_autosaves(keep=8)
@@ -1615,7 +1739,7 @@ async def execute_end_turn(gs: GameState) -> str:
         log.debug("Save scumming check failed", exc_info=True)
 
     events.sort(key=lambda e: e.priority)
-    return gs._build_turn_report(
+    report = gs._build_turn_report(
         turn_before,
         turn_after,
         events,
@@ -1623,3 +1747,12 @@ async def execute_end_turn(gs: GameState) -> str:
         stockpiles=snap_after.stockpiles if snap_after else None,
         score=game_score,
     )
+    if resuming:
+        report += (
+            f"\n\nNOTE: this advance completed after an earlier end_turn call "
+            f"(sent on turn {turn_before}) that did not report it. Turn "
+            f"{turn_after} has NOT been ended — play it, then call end_turn again."
+        )
+    if regression_warning:
+        report = f"{regression_warning}\n\n{report}"
+    return report

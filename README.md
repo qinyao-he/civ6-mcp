@@ -55,12 +55,10 @@ Enable the FireTuner debug interface and configure recommended settings:
 <details>
 <summary><strong>Windows: additional setup</strong></summary>
 
-**Install the Civ 6 SDK** — the tuner server is part of the SDK, not the base game:
-1. In Steam, go to Library → filter by Tools
-2. Find and install "Sid Meier's Civilization VI SDK"
+**The Civ 6 SDK is not required.** The tuner listener is compiled into the retail `CivilizationVI.exe`, so `EnableTuner 1` plus a full game restart is enough. The SDK is only needed if you want Firaxis's own `FireTuner.exe` GUI.
 
 **Important notes:**
-- Close `FireTuner.exe` (the SDK's GUI tool) before running civ6-mcp — the game only allows **one** tuner connection at a time
+- If you do use `FireTuner.exe`, close it before running civ6-mcp — the game only allows **one** tuner connection at a time
 - Do **not** run from WSL — the network bridging between WSL2 and Windows is unreliable and the tuner server locks up after failed connections
 - If the connection fails, **restart the game** — the tuner often hangs after a bad handshake and won't recover until the process is recycled
 </details>
@@ -106,6 +104,8 @@ uv run python scripts/test_connection.py
 ```
 
 You should see a successful handshake and a list of Lua states (GameCore_Tuner, InGame, etc.).
+
+The MCP server also serves a read-only dashboard API on `http://127.0.0.1:8000`. Set `CIV_MCP_WEB_PORT` to move it (`0` disables it) and `CIV_MCP_WEB_HOST` to bind another interface — the API has no authentication, so only expose it on networks you trust.
 
 ### 4. Configure your MCP client
 
