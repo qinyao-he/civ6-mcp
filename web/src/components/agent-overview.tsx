@@ -39,7 +39,7 @@ function ScoreDelta({
   if (delta === 0) return null;
   return (
     <span
-      className={`text-[10px] font-medium ${delta > 0 ? "text-patina" : "text-terracotta"}`}
+      className={`text-xs font-medium ${delta > 0 ? "text-gain" : "text-loss"}`}
     >
       {delta > 0 ? "+" : ""}
       {Math.round(delta * 10) / 10}
@@ -72,7 +72,7 @@ function YieldPill({
           </span>
           <ScoreDelta current={value} prev={prev} suffix={suffix} />
         </span>
-        <span className="text-xs uppercase tracking-wider text-marble-600">
+        <span className="text-xs text-marble-600">
           {label}
         </span>
       </div>
@@ -116,7 +116,7 @@ export function AgentOverview({
         />
         <div className="flex flex-1 flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between">
           <div>
-            <h2 className="font-display text-2xl font-bold tracking-wide text-marble-800">
+            <h2 className="font-display text-2xl font-medium tracking-[-0.015em] text-marble-800">
               Turn {a.turn}
             </h2>
             <p className="mt-0.5 flex items-center gap-1.5 text-sm text-marble-600">
@@ -131,8 +131,8 @@ export function AgentOverview({
               <AnimatedNumber value={a.score} decimals={0} />
               <ScoreDelta current={a.score} prev={pa?.score} />
             </div>
-            <p className="font-mono text-xs tabular-nums text-marble-600">
-              Entry {index + 1} / {total}
+            <p className="text-xs tabular-nums text-marble-600">
+              Entry {index + 1} of {total}
             </p>
           </div>
         </div>
@@ -164,7 +164,7 @@ export function AgentOverview({
           icon={<CivIcon icon={Coins} color={CIV6_COLORS.gold} />}
           value={a.gold_per_turn}
           prev={pa?.gold_per_turn}
-          label="GPT"
+          label="Gold/t"
           suffix="/t"
         />
         <YieldPill
@@ -228,7 +228,7 @@ export function AgentOverview({
               <AnimatedNumber value={a.era_score} decimals={0} />
               <ScoreDelta current={a.era_score} prev={pa?.era_score} />
             </span>
-            <span className="text-xs uppercase tracking-wider text-marble-500">
+            <span className="text-xs text-marble-600">
               Era Score
             </span>
           </div>
@@ -240,8 +240,8 @@ export function AgentOverview({
             size="sm"
           />
           <div className="flex flex-col">
-            <span className="font-mono text-sm text-marble-800">{a.age}</span>
-            <span className="text-xs uppercase tracking-wider text-marble-500">
+            <span className="text-sm text-marble-800">{cleanCivName(a.age)}</span>
+            <span className="text-xs text-marble-600">
               Age
             </span>
           </div>
@@ -250,10 +250,10 @@ export function AgentOverview({
           <div className="flex items-center gap-1.5 rounded-sm bg-marble-100 px-2 py-1">
             <CivIcon icon={Crown} color={CIV6_COLORS.goldMetal} size="sm" />
             <div className="flex flex-col">
-              <span className="font-mono text-sm text-marble-800">
+              <span className="text-sm text-marble-800">
                 {cleanCivName(a.government)}
               </span>
-              <span className="text-xs uppercase tracking-wider text-marble-500">
+              <span className="text-xs text-marble-600">
                 Government
               </span>
             </div>
@@ -264,8 +264,8 @@ export function AgentOverview({
       {/* Strategic resources */}
       {Object.keys(a.stockpiles).length > 0 && (
         <div className="mb-4">
-          <h3 className="mb-1.5 font-display text-xs font-bold uppercase tracking-[0.08em] text-marble-500">
-            Strategic Resources
+          <h3 className="mb-1.5 panel-head">
+            Strategic resources
           </h3>
           <div className="flex flex-wrap gap-1.5">
             {Object.entries(a.stockpiles).map(([name, amt]) => {
@@ -281,8 +281,9 @@ export function AgentOverview({
                     color={meta?.color || CIV6_COLORS.normal}
                     size="sm"
                   />
-                  <span className="font-mono text-xs tabular-nums text-marble-800">
-                    {name.charAt(0) + name.slice(1).toLowerCase()}: {amt}
+                  <span className="text-xs text-marble-800">
+                    {name.charAt(0) + name.slice(1).toLowerCase()}{" "}
+                    <span className="font-mono tabular-nums">{amt}</span>
                   </span>
                 </div>
               );
@@ -294,7 +295,7 @@ export function AgentOverview({
       {/* Luxury resources */}
       {Object.keys(a.luxuries).length > 0 && (
         <div className="mb-4">
-          <h3 className="mb-1.5 font-display text-xs font-bold uppercase tracking-[0.08em] text-marble-500">
+          <h3 className="mb-1.5 panel-head">
             Luxuries
           </h3>
           <div className="flex flex-wrap gap-1.5">
@@ -309,10 +310,10 @@ export function AgentOverview({
                     className="flex items-center gap-1 rounded-sm bg-marble-100 px-2 py-0.5"
                   >
                     <CivIcon icon={meta.icon} color={meta.color} size="sm" />
-                    <span className="font-mono text-xs text-marble-700">
+                    <span className="text-xs text-marble-700">
                       {label}
                       {amt > 1 ? (
-                        <span className="text-marble-500"> x{amt}</span>
+                        <span className="font-mono tabular-nums text-marble-600"> ×{amt}</span>
                       ) : (
                         ""
                       )}
@@ -325,10 +326,10 @@ export function AgentOverview({
                   key={name}
                   className="rounded-sm bg-marble-100 px-2 py-0.5"
                 >
-                  <span className="font-mono text-xs text-marble-700">
+                  <span className="text-xs text-marble-700">
                     {label}
                     {amt > 1 ? (
-                      <span className="text-marble-500"> x{amt}</span>
+                      <span className="font-mono tabular-nums text-marble-600"> ×{amt}</span>
                     ) : (
                       ""
                     )}

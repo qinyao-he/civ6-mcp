@@ -1,6 +1,6 @@
 """MCP server for Civilization VI — lets LLM agents read game state and play.
 
-Uses FastMCP with the lifespan pattern to maintain a persistent TCP connection
+Uses MCPServer (MCP Python SDK 2) with the lifespan pattern to maintain a persistent TCP connection
 to the running game via FireTuner protocol.
 """
 
@@ -17,11 +17,13 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 import uvicorn
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import ToolAnnotations
 
 from civ_mcp import game_launcher, heartbeat
 from civ_mcp.game_over_watchdog import GameOverWatchdog
 from civ_mcp import narrate as nr
+from civ_mcp.version import VERSION
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.diary import (
     diary_path as _diary_path,
@@ -42,7 +44,13 @@ from civ_mcp.telemetry import (
     LocalSink,
     TelemetryEmitter,
 )
-from civ_mcp.web_api import create_app
+from civ_mcp.settings import AUTO_RECOVER_ENV, auto_recover_enabled, env_flag
+from civ_mcp.web_api import (
+    DISABLE_WEB_ENV,
+    ENABLE_WEB_ENV,
+    create_app,
+    web_api_settings,
+)
 
 log = logging.getLogger(__name__)
 
@@ -58,30 +66,43 @@ class AppContext:
     watchdog: GameOverWatchdog
 
 
+def _load_failed(result: str) -> bool:
+    """True when load_game_save reported that nothing is loading."""
+    return result.startswith(("FAILED", "Error"))
+
+
+def _load_retryable(result: str) -> bool:
+    """True when a failed menu load left the game on the main menu.
+
+    A missing save leaves it on the save list (or there is no such file), so
+    a retry, which starts by looking for "Single Player", cannot help.
+    """
+    return result.startswith("FAILED") and not result.startswith("FAILED: Save '")
+
+
 async def _auto_boot(conn: GameConnection, save_name: str) -> None:
     """Launch game and load a save before MCP tools become available.
 
     Called during lifespan when CIV_MCP_SAVE_FILE is set (eval mode).
     Blocks until the game is loaded and ready for play.
     """
-    import glob
-
-    from civ_mcp.game_lifecycle import load_game_save
+    from civ_mcp.game_lifecycle import clear_mcp_autosaves, load_game_save
 
     # 0. Clear stale MCP autosaves. These are the saves that the main
     # menu's "Continue Game" button would load. If a previous run
     # crashed at T197, "Continue Game" resumes T197 instead of loading
     # the scenario save. Clearing them makes "Continue Game" harmless
     # (it would load the scenario save or nothing).
-    # This does NOT break --resume-save which loads by name via Lua.
-    stale = glob.glob(os.path.join(game_launcher.SINGLE_SAVE_DIR, "0_MCP_*.Civ6Save"))
-    if stale:
-        for f in stale:
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        log.info("Auto-boot: cleared %d stale MCP autosave(s)", len(stale))
+    # This deletes every 0_MCP_* save, including other runs', so it only
+    # happens with CIV_MCP_PRUNE_OLD_SAVES=1 (set by the benchmark harness).
+    cleared = clear_mcp_autosaves()
+    if cleared is None:
+        log.info(
+            "Auto-boot: leaving existing MCP autosaves in place "
+            "(CIV_MCP_PRUNE_OLD_SAVES is not set)"
+        )
+    elif cleared:
+        log.info("Auto-boot: cleared %d stale MCP autosave(s)", cleared)
 
     # 1. Launch game (or reuse if already running).
     # The eval runner's ensure_game_ready() typically launches the game
@@ -153,10 +174,25 @@ async def _auto_boot(conn: GameConnection, save_name: str) -> None:
                 heartbeat.write("error")
                 return
 
-    # 3. Load save (Lua on Windows/macOS, OCR menu nav on Linux)
+    # 3. Load save. From the main menu (the usual case here) this is OCR
+    # menu navigation on every platform — there is no InGame Lua state to
+    # run Network.LoadGame in. If a game is already in progress it is a Lua
+    # load, except on Linux with CIV_MCP_LINUX_SKIP_LUA_LOAD set (the
+    # benchmark harness sets it), where it is kill + relaunch + OCR.
     log.info("Auto-boot: loading save '%s'...", save_name)
     result = await load_game_save(conn, save_name)
     log.info("Auto-boot: load result: %s", result)
+    if _load_retryable(result):
+        log.warning("Auto-boot: load failed, retrying once...")
+        await asyncio.sleep(5)
+        result = await load_game_save(conn, save_name)
+        log.info("Auto-boot: retry load result: %s", result)
+    if _load_failed(result):
+        # Step 4 would click whatever "CONTINUE" is on screen and then wait
+        # on a menu, so stop here.
+        log.error("Auto-boot: could not load '%s'; no game loaded", save_name)
+        heartbeat.write("error")
+        return
     heartbeat.write("loading")
 
     # 4. Wait for save to load, click through leader intro, then reconnect.
@@ -165,16 +201,25 @@ async def _auto_boot(conn: GameConnection, save_name: str) -> None:
     # click grid if OCR fails. Verify the click actually worked by
     # checking for Lua states (only available once in-game, not on leader
     # screen).
-    log.info("Auto-boot: waiting 15s for save to load...")
-    await asyncio.sleep(15)
-    clicked = await asyncio.to_thread(
-        lambda: game_launcher._click_text("CONTINUE", timeout=105, post_delay=1),
-    )
-    if clicked:
-        log.info("Auto-boot: clicked CONTINUE GAME via OCR")
+    loader_clicked = "Clicked CONTINUE" in result
+    if loader_clicked:
+        # Menu navigation already clicked CONTINUE GAME. Hunting for it again
+        # would end in blind positional clicks on the live map, landing on
+        # whatever window is in front. If the click was swallowed, the
+        # check below finds no GameCore and looks for the button by OCR.
+        log.info("Auto-boot: leader screen already dismissed by the loader")
+        clicked = True
     else:
-        log.warning("Auto-boot: OCR missed CONTINUE — using positional click grid")
-        await asyncio.to_thread(game_launcher._click_continue_positional)
+        log.info("Auto-boot: waiting 15s for save to load...")
+        await asyncio.sleep(15)
+        clicked = await asyncio.to_thread(
+            lambda: game_launcher._click_text("CONTINUE", timeout=105, post_delay=1),
+        )
+        if clicked:
+            log.info("Auto-boot: clicked CONTINUE GAME via OCR")
+        else:
+            log.warning("Auto-boot: OCR missed CONTINUE — using positional click grid")
+            await asyncio.to_thread(game_launcher._click_continue_positional)
 
     # Verify the click worked — Lua states only appear once past the
     # leader screen into gameplay. Retry positional click if needed.
@@ -193,7 +238,19 @@ async def _auto_boot(conn: GameConnection, save_name: str) -> None:
         # Retry positional click every 10s in case the first click missed
         if attempt > 0 and attempt % 10 == 0:
             heartbeat.write("loading")  # keep heartbeat fresh during retry
-            if not clicked:
+            if loader_clicked:
+                # No game yet after the loader's click: it may have been
+                # swallowed. OCR found the button once, so look again. Never
+                # fall back to positional clicks here: a failed reconnect
+                # does not mean the leader screen is still up, and on a live
+                # map those clicks hit whatever is in front.
+                log.info("Auto-boot: no game yet after the loader's click")
+                await asyncio.to_thread(
+                    lambda: game_launcher._click_text(
+                        "CONTINUE", timeout=5, post_delay=1
+                    ),
+                )
+            elif not clicked:
                 log.info("Auto-boot: retrying positional click (attempt %d)", attempt)
                 await asyncio.to_thread(game_launcher._click_continue_positional)
         await asyncio.sleep(1)
@@ -204,7 +261,8 @@ async def _auto_boot(conn: GameConnection, save_name: str) -> None:
 
     # 5. Verify correct save loaded. If the wrong save loaded (e.g.
     # main-menu "Continue Game" loaded a stale autosave instead of the
-    # scenario save), reload the correct one via Lua — no OCR needed.
+    # scenario save), reload the correct one with load_game_save (Lua
+    # where enabled — see step 3 — otherwise kill + relaunch + OCR).
     try:
         verify = await conn.execute_read(
             "local t = Game.GetCurrentGameTurn(); "
@@ -284,8 +342,30 @@ async def _auto_boot(conn: GameConnection, save_name: str) -> None:
         log.debug("Auto-boot: save verification failed", exc_info=True)
 
 
+def _web_server(gs: GameState) -> uvicorn.Server | None:
+    """Build (but do not start) the dashboard API server, or None if disabled.
+
+    The API is unauthenticated, so it only starts when CIV_MCP_ENABLE_WEB is
+    set, and then binds to loopback. Set CIV_MCP_WEB_HOST=0.0.0.0 as well to
+    expose it to other machines on purpose. CIV_MCP_DISABLE_WEB keeps it off
+    even when it is enabled.
+    """
+    web = web_api_settings()
+    if not web.enabled:
+        if env_flag(DISABLE_WEB_ENV):
+            log.info("Web API disabled (%s is set)", DISABLE_WEB_ENV)
+        else:
+            log.info("Web API disabled, set %s=1 to enable", ENABLE_WEB_ENV)
+        return None
+    uvi_config = uvicorn.Config(
+        create_app(gs), host=web.host, port=web.port, log_level="info"
+    )
+    log.info("Web API listening on http://%s:%d", web.host, web.port)
+    return uvicorn.Server(uvi_config)
+
+
 @asynccontextmanager
-async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
+async def lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     conn = GameConnection()
 
     # Telemetry emitter — routes events to local JSONL + optional cloud sink
@@ -330,35 +410,12 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     popup_watcher.start()
     watchdog.start()
 
-    # Start the read-only web dashboard API as a background task. Loopback by
-    # default (it has no auth); CIV_MCP_WEB_HOST overrides, CIV_MCP_WEB_PORT=0
-    # disables it.
-    web_host = os.environ.get("CIV_MCP_WEB_HOST", "127.0.0.1")
-    web_port = int(os.environ.get("CIV_MCP_WEB_PORT", "8000"))
-    uvi_server = None
+    # Start the web dashboard API as a background task, only when
+    # CIV_MCP_ENABLE_WEB is set (loopback:8000 unless overridden)
+    uvi_server = _web_server(gs)
     api_task = None
-    if web_port:
-        web_app = create_app(gs)
-        uvi_config = uvicorn.Config(
-            web_app, host=web_host, port=web_port, log_level="info"
-        )
-        uvi_server = uvicorn.Server(uvi_config)
-
-        async def _serve_web() -> None:
-            # uvicorn calls sys.exit(1) when the port is taken (e.g. a second
-            # MCP client started its own server); that must not kill MCP.
-            try:
-                await uvi_server.serve()
-            except SystemExit:
-                log.warning(
-                    "Web API could not start on %s:%d (port in use?) — "
-                    "MCP tools are unaffected",
-                    web_host,
-                    web_port,
-                )
-
-        api_task = asyncio.create_task(_serve_web())
-        log.info("Web API starting on http://%s:%d", web_host, web_port)
+    if uvi_server is not None:
+        api_task = asyncio.create_task(uvi_server.serve())
 
     try:
         yield AppContext(
@@ -375,17 +432,23 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         await watchdog.stop()
         await camera.stop()
         await popup_watcher.stop()
-        if uvi_server and api_task:
+        if uvi_server is not None and api_task is not None:
             uvi_server.should_exit = True
             await api_task
         await conn.disconnect()
 
 
-mcp = FastMCP(
+mcp = MCPServer(
     "Civilization VI",
     instructions="Read game state and issue commands to a running Civ 6 game. Call get_game_overview first to orient yourself.",
+    version=VERSION,
     lifespan=lifespan,
 )
+
+# Tool hints for clients: queries only read game state; destructive tools
+# restart, load or kill the game.
+READ_ONLY = ToolAnnotations(read_only_hint=True)
+DESTRUCTIVE = ToolAnnotations(destructive_hint=True)
 
 
 def _get_game(ctx: Context) -> GameState:
@@ -431,15 +494,70 @@ def _result_summary(result: str) -> str:
     return line[:120] + "..." if len(line) > 120 else line
 
 
-# Kill + relaunch the game after repeated connection failures. On by default
-# only for eval auto-boot runs (CIV_MCP_SAVE_FILE); CIV_MCP_AUTO_RECOVER=1/0
-# overrides.
-_AUTO_RECOVER = (
-    os.environ.get(
-        "CIV_MCP_AUTO_RECOVER", "1" if os.environ.get("CIV_MCP_SAVE_FILE") else "0"
-    )
-    == "1"
+# Consecutive tool calls that must fail to reach the game before the server
+# treats it as crashed.
+_CONN_ERROR_THRESHOLD = 5
+
+_NOT_RESTARTED = (
+    "Nothing was restarted: the server only kills and relaunches the game "
+    f"by itself when {AUTO_RECOVER_ENV}=1 is set."
 )
+
+
+def _connection_lost_help(error: str, failures: int, turn: Any) -> str:
+    """What to do when the game stays unreachable and auto-recovery is off."""
+    save = None
+    try:
+        from civ_mcp.autosave import get_autosave_for_turn, get_latest_autosave
+
+        save = get_autosave_for_turn(int(turn)) if turn else get_latest_autosave()
+    except Exception:
+        log.debug("Could not work out a recovery save", exc_info=True)
+    restart = (
+        f'restart_and_load("{save}") kills it, relaunches it and loads that save'
+        if save
+        else "restart_and_load() kills it, relaunches it and loads the most "
+        "recent autosave"
+    )
+    return (
+        f"{error}\n\n"
+        f"The game has not answered {failures} tool calls in a row. "
+        f"{_NOT_RESTARTED}\n"
+        "To reconnect: check that Civilization VI is running with "
+        "EnableTuner=1 and that a game is loaded (not the main menu), then "
+        "call any tool again — the connection is retried on every call.\n"
+        f"If the game has crashed or frozen: {restart} "
+        "(anything since that save is lost)."
+    )
+
+
+def _hang_help(hang_result: str, save_exists: bool) -> str:
+    """Turn end_turn's internal ``HANG:{turn}:{save}|...`` marker into advice
+    for when auto-recovery is off."""
+    marker = hang_result.split("|", 1)[0]
+    _, turn, save = marker.split(":")
+    missing = (
+        ""
+        if save_exists
+        else " That save file was not found — call list_saves to pick another."
+    )
+    return (
+        f"End turn requested, but the turn is still {turn} and nothing is "
+        "blocking it: AI turn processing appears stuck. "
+        f"{_NOT_RESTARTED}\n"
+        "A long AI turn can look like this. Call end_turn again to keep "
+        "waiting, and check get_pending_diplomacy and dismiss_popup.\n"
+        f'If the game is frozen: restart_and_load("{save}") kills it, '
+        "relaunches it and loads the autosave for this turn." + missing
+    )
+
+
+def _hang_save_exists(save: str) -> bool:
+    """MCP saves (0_MCP_*) live in SINGLE_SAVE_DIR, game autosaves in SAVE_DIR."""
+    return any(
+        os.path.exists(os.path.join(d, f"{save}.Civ6Save"))
+        for d in (game_launcher.SINGLE_SAVE_DIR, game_launcher.SAVE_DIR)
+    )
 
 
 async def _logged(
@@ -483,17 +601,13 @@ async def _logged(
         await logger.log_error(tool_name, result)
 
         # Connection-loss recovery: after consecutive failures,
-        # the game has likely crashed. Auto-restart from autosave — only for
-        # unattended eval runs; interactively the game may just be loading,
-        # and killing it would discard the player's unsaved progress.
+        # the game has likely crashed. With CIV_MCP_AUTO_RECOVER set,
+        # auto-restart from autosave; otherwise say how to recover and
+        # leave the game process alone.
         _logged._conn_errors = getattr(_logged, "_conn_errors", 0) + 1
-        if _logged._conn_errors >= 5 and not _AUTO_RECOVER:
-            result += (
-                "\nThe game has been unreachable for several calls. If it is still"
-                " loading, wait and retry; if it crashed or hung, call"
-                " restart_and_load with the latest 0_MCP_ autosave."
-            )
-        elif _logged._conn_errors >= 5:
+        if _logged._conn_errors >= _CONN_ERROR_THRESHOLD:
+            if not auto_recover_enabled():
+                return _connection_lost_help(result, _logged._conn_errors, logger._turn)
             log.error(
                 "CONNECTION RECOVERY: %d consecutive connection failures "
                 "— triggering restart_and_load",
@@ -550,7 +664,7 @@ async def _logged(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_game_overview(ctx: Context) -> str:
     """Get a high-level summary of the current game state.
 
@@ -617,7 +731,7 @@ async def get_game_overview(ctx: Context) -> str:
     return await _logged(ctx, "get_game_overview", {}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_units(ctx: Context) -> str:
     """List all your units with position, type, movement, and health.
 
@@ -644,7 +758,7 @@ async def get_units(ctx: Context) -> str:
     return await _logged(ctx, "get_units", {}, _run, tiles=unit_tiles)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_spies(ctx: Context) -> str:
     """List all your spy units with position, rank, city, and available missions.
 
@@ -714,7 +828,7 @@ async def spy_action(
     return result
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_cities(ctx: Context) -> str:
     """List all your cities with yields, population, production, growth, and loyalty.
 
@@ -730,7 +844,7 @@ async def get_cities(ctx: Context) -> str:
     return await _logged(ctx, "get_cities", {}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_city_production(ctx: Context, city_id: int) -> str:
     """List what a city can produce right now.
 
@@ -749,7 +863,7 @@ async def get_city_production(ctx: Context, city_id: int) -> str:
     return await _logged(ctx, "get_city_production", {"city_id": city_id}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_map_area(
     ctx: Context, center_x: int, center_y: int, radius: int = 2
 ) -> str:
@@ -780,7 +894,7 @@ async def get_map_area(
     return result
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_settle_advisor(ctx: Context, unit_id: int) -> str:
     """List best settle locations near a settler unit.
 
@@ -800,7 +914,7 @@ async def get_settle_advisor(ctx: Context, unit_id: int) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_pathing_estimate(
     ctx: Context, unit_id: int, target_x: int, target_y: int
 ) -> str:
@@ -828,7 +942,7 @@ async def get_pathing_estimate(
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_global_settle_advisor(ctx: Context) -> str:
     """Find the best settle locations across the entire revealed map.
 
@@ -847,7 +961,7 @@ async def get_global_settle_advisor(ctx: Context) -> str:
     return await _logged(ctx, "get_global_settle_advisor", {}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_builder_tasks(ctx: Context) -> str:
     """Get a prioritized task board for all your builders.
 
@@ -871,7 +985,7 @@ async def get_builder_tasks(ctx: Context) -> str:
     return await _logged(ctx, "get_builder_tasks", {}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_empire_resources(ctx: Context) -> str:
     """Get a summary of all resources in and near your empire.
 
@@ -887,7 +1001,7 @@ async def get_empire_resources(ctx: Context) -> str:
     return await _logged(ctx, "get_empire_resources", {}, _run)
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_strategic_map(ctx: Context) -> str:
     """Get fog-of-war boundaries and unclaimed resources across the map.
 
@@ -904,7 +1018,7 @@ async def get_strategic_map(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_diplomacy(ctx: Context) -> str:
     """Get diplomatic status with all known civilizations.
 
@@ -922,7 +1036,7 @@ async def get_diplomacy(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_tech_civics(ctx: Context) -> str:
     """Get technology and civic research status.
 
@@ -938,7 +1052,7 @@ async def get_tech_civics(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_pending_trades(ctx: Context) -> str:
     """Check for pending trade deal offers from other civilizations.
 
@@ -954,7 +1068,7 @@ async def get_pending_trades(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_policies(ctx: Context) -> str:
     """Get current government, policy slots, and available policies.
 
@@ -968,7 +1082,7 @@ async def get_policies(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_notifications(ctx: Context) -> str:
     """Get all active game notifications.
 
@@ -986,7 +1100,7 @@ async def get_notifications(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_pending_diplomacy(ctx: Context) -> str:
     """Check for pending diplomacy encounters (e.g. first meeting with a civ).
 
@@ -1008,7 +1122,7 @@ async def get_pending_diplomacy(ctx: Context) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_governors(ctx: Context) -> str:
     """Get governor status, appointed governors, and available types.
 
@@ -1082,7 +1196,7 @@ async def promote_governor(
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_unit_promotions(ctx: Context, unit_id: int) -> str:
     """List available promotions for a unit.
 
@@ -1120,7 +1234,7 @@ async def promote_unit(ctx: Context, unit_id: int, promotion_type: str) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_city_states(ctx: Context) -> str:
     """List known city-states with envoy counts and types.
 
@@ -1152,7 +1266,7 @@ async def send_envoy(ctx: Context, player_id: int) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_pantheon_beliefs(ctx: Context) -> str:
     """Get pantheon status and available beliefs for selection.
 
@@ -1283,7 +1397,7 @@ async def choose_dedication(ctx: Context, dedication_index: int) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_trade_options(ctx: Context, other_player_id: int) -> str:
     """See what both sides can trade — like opening the trade screen.
 
@@ -1868,7 +1982,7 @@ async def set_research(ctx: Context, tech_or_civic: str, category: str = "tech")
     )
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def end_turn(
     ctx: Context,
     tactical: str = "",
@@ -1981,7 +2095,7 @@ async def end_turn(
             agent_client = ""
             agent_client_ver = ""
             try:
-                ci = ctx.session.client_params.clientInfo
+                ci = ctx.session.client_params.client_info
                 agent_client = ci.name or ""
                 agent_client_ver = ci.version or ""
             except Exception:
@@ -2040,19 +2154,17 @@ async def end_turn(
     # stuck after ~39s of polling with no blockers found.
     # Recovery: restart_and_load the MCP autosave, reconnect, retry
     # up to _MAX_HANG_RETRIES times with escalating waits.
+    # Only with CIV_MCP_AUTO_RECOVER set; otherwise the game is left
+    # alone and the agent is told how to recover (hang_advice, applied
+    # after the game-over recheck below, which keys on the HANG marker).
     # ---------------------------------------------------------------
     _MAX_HANG_RETRIES = 3
     _HANG_EXTRA_WAIT = [0, 15, 30]  # extra seconds before retry per attempt
 
-    if result.startswith("HANG:") and not _AUTO_RECOVER:
-        # Interactive: the hung game still holds the player's session; killing
-        # it is the agent's (or player's) call, and an in-game load is faster.
-        hang_save = result.split("|", 1)[0].split(":")[2]
-        result += (
-            f"\nThe game was left running (auto-restart is off outside eval runs)."
-            f" Call end_turn again to keep waiting, or load_game_save('{hang_save}')"
-            f" to reload this turn in-game. If the replay hangs again, load an"
-            f" earlier 0_MCP_ save and play the turn differently."
+    hang_advice: str | None = None
+    if result.startswith("HANG:") and not auto_recover_enabled():
+        hang_advice = _hang_help(
+            result, _hang_save_exists(result.split("|", 1)[0].split(":")[2])
         )
     elif result.startswith("HANG:") and not gs._hang_retry_active:
         parts = result.split("|", 1)
@@ -2281,6 +2393,9 @@ async def end_turn(
         except Exception:
             log.debug("HANG game-over recheck failed", exc_info=True)
 
+    if hang_advice is not None and result.startswith("HANG:"):
+        result = hang_advice
+
     if "GAME OVER" in result:
         heartbeat.write("finished", turn=_diary_turn or 0)
         try:
@@ -2322,7 +2437,7 @@ async def end_turn(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_diary(
     ctx: Context,
     last_n: int = 5,
@@ -2386,7 +2501,7 @@ async def get_diary(
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_trade_routes(ctx: Context) -> str:
     """Get trade route capacity, active routes, and trader status.
 
@@ -2402,7 +2517,7 @@ async def get_trade_routes(ctx: Context) -> str:
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_trade_destinations(ctx: Context, unit_id: int) -> str:
     """List valid trade route destinations for a trader unit.
 
@@ -2427,7 +2542,7 @@ async def get_trade_destinations(ctx: Context, unit_id: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_district_advisor(ctx: Context, city_id: int, district_type: str) -> str:
     """Show best tiles to place a district with adjacency bonuses.
 
@@ -2459,7 +2574,7 @@ async def get_district_advisor(ctx: Context, city_id: int, district_type: str) -
     )
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_wonder_advisor(ctx: Context, city_id: int, wonder_name: str) -> str:
     """Show best tiles to place a wonder with displacement cost analysis.
 
@@ -2499,7 +2614,7 @@ async def get_wonder_advisor(ctx: Context, city_id: int, wonder_name: str) -> st
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_purchasable_tiles(ctx: Context, city_id: int) -> str:
     """List tiles a city can purchase with gold.
 
@@ -2569,7 +2684,7 @@ async def change_government(ctx: Context, government_type: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_great_people(ctx: Context) -> str:
     """See available Great People and recruitment progress.
 
@@ -2674,7 +2789,7 @@ async def reject_great_person(ctx: Context, individual_id: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_world_congress(ctx: Context) -> str:
     """Get World Congress status, active resolutions, and voting options.
 
@@ -2727,7 +2842,7 @@ async def queue_wc_votes(ctx: Context, votes: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_victory_progress(ctx: Context) -> str:
     """Get victory condition progress for all civilizations.
 
@@ -2750,7 +2865,7 @@ async def get_victory_progress(ctx: Context) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def get_religion_spread(ctx: Context) -> str:
     """Get per-city religion breakdown across all visible cities.
 
@@ -2808,7 +2923,7 @@ async def dismiss_popup(ctx: Context) -> str:
     return await _logged(ctx, "dismiss_popup", {}, gs.dismiss_popup)
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def run_lua(ctx: Context, code: str, context: str = "gamecore") -> str:
     """Run arbitrary Lua code in the game. Advanced escape hatch — prefer built-in tools.
 
@@ -2836,7 +2951,7 @@ async def run_lua(ctx: Context, code: str, context: str = "gamecore") -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool(annotations={"readOnlyHint": True})
+@mcp.tool(annotations=READ_ONLY)
 async def list_saves(ctx: Context) -> str:
     """List available save files (normal, autosave).
 
@@ -2847,7 +2962,7 @@ async def list_saves(ctx: Context) -> str:
     return await _logged(ctx, "list_saves", {}, gs.list_saves)
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def load_save(ctx: Context, save_index: int) -> str:
     """Load a save file by index from the most recent list_saves() result.
 
@@ -2863,17 +2978,19 @@ async def load_save(ctx: Context, save_index: int) -> str:
     )
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def load_game_save(ctx: Context, save_name: str) -> str:
     """Load a save file by name. No need to call list_saves first.
 
     Args:
-        save_name: Save name without extension (e.g. "0_MCP_0079",
-                   "0A_GROUND_CONTROL", "AutoSave_0221", "quicksave").
+        save_name: Save name (e.g. "0_MCP_0079", "0A_GROUND_CONTROL",
+                   "AutoSave_0221", "quicksave"). A trailing ".Civ6Save"
+                   is accepted and ignored.
 
-    Tries Lua-based loading first (fast, ~5s). If the save isn't found
-    via Lua (common for autosaves/quicksaves), falls back to OCR menu
-    navigation (~90s) after verifying the file exists on disk.
+    Tries Lua-based loading first (fast, ~5s; needs a game in progress).
+    If that does not load the save, verifies the file exists on disk and
+    falls back to OCR menu navigation (~90s). When a game is in progress
+    the fallback kills and relaunches the game first.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -2891,7 +3008,7 @@ async def load_game_save(ctx: Context, save_name: str) -> str:
 # process itself. Hardcoded to Civ 6 only (no arbitrary system commands).
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def kill_game(ctx: Context) -> str:
     """Kill the Civ 6 game process and wait for Steam to deregister.
 
@@ -2901,7 +3018,7 @@ async def kill_game(ctx: Context) -> str:
     return await game_launcher.kill_game()
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def launch_game(ctx: Context) -> str:
     """Launch Civ 6 via Steam.
 
@@ -2915,7 +3032,7 @@ async def launch_game(ctx: Context) -> str:
     return await game_launcher.launch_game()
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def load_save_from_menu(ctx: Context, save_name: str | None = None) -> str:
     """Navigate the main menu to load a save via OCR-guided clicking.
 
@@ -2933,7 +3050,7 @@ async def load_save_from_menu(ctx: Context, save_name: str | None = None) -> str
     return await game_launcher.load_save_from_menu(save_name)
 
 
-@mcp.tool(annotations={"destructiveHint": True})
+@mcp.tool(annotations=DESTRUCTIVE)
 async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
     """Full game recovery: kill, relaunch, and load a save.
 

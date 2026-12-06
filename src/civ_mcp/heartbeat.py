@@ -7,8 +7,8 @@ can read phase and turn via SSH without process-detection hacks.
 import json
 import logging
 import os
-import tempfile
 import time
+import uuid
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -44,7 +44,14 @@ def bind_eval(model_id: str, scenario_id: str) -> None:
 
 
 def write(phase: str, turn: int = 0) -> None:
-    """Write heartbeat.json atomically (tmp + rename)."""
+    """Write heartbeat.json atomically (unique temp file + rename).
+
+    The temp file gets a name no other writer uses and is created
+    exclusively, so two servers (or two threads) writing at once cannot
+    truncate each other's half-written file, and a file or symlink already
+    sitting at the temp path is never written through.
+    """
+    tmp: Path | None = None
     try:
         HEARTBEAT_PATH.parent.mkdir(parents=True, exist_ok=True)
         data = {
@@ -58,17 +65,19 @@ def write(phase: str, turn: int = 0) -> None:
             "model_id": _model_id,
             "scenario_id": _scenario_id,
         }
-        # Unique temp file in the same directory: concurrent servers can't
-        # clobber each other's temp, and O_EXCL never follows a planted symlink.
-        fd, tmp = tempfile.mkstemp(
-            dir=HEARTBEAT_PATH.parent, prefix="heartbeat.", suffix=".tmp"
+        tmp = HEARTBEAT_PATH.with_name(
+            f"{HEARTBEAT_PATH.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         )
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(json.dumps(data))
-            os.replace(tmp, HEARTBEAT_PATH)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        # "x": fail rather than open something that already exists there.
+        with open(tmp, "x", encoding="utf-8") as f:
+            f.write(json.dumps(data))
+        # The file is closed before the rename — Windows refuses to rename
+        # an open file.
+        os.replace(tmp, HEARTBEAT_PATH)
     except Exception:
         log.debug("Failed to write heartbeat", exc_info=True)
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass

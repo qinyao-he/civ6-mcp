@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import sys
+from collections.abc import Mapping
 
 from civ_mcp import lua as lq
 from civ_mcp.connection import GameConnection
+from civ_mcp.settings import env_flag, prune_old_saves_enabled
 
 log = logging.getLogger(__name__)
 
@@ -274,13 +277,33 @@ async def dismiss_popup(conn: GameConnection) -> str:
 # ------------------------------------------------------------------
 
 
-# Autosaves written by this server process. Cleanup only ever deletes these,
-# so MCP saves left by earlier runs or other games are kept (GitHub #27).
-_saved_this_run: set[str] = set()
+# Saves this server process has asked the game to write: normalised name ->
+# time of the first request. Cleanup only treats a 0_MCP_* file as its own
+# if it is listed here and has been modified since, so a same-named save
+# left by an earlier run that we failed to overwrite is not ours.
+_saves_requested: dict[str, float] = {}
+_MTIME_SLACK_SECONDS = 2.0  # some filesystems keep coarse timestamps
+
+
+def _written_by_this_process(path: str) -> bool:
+    import os
+
+    name = os.path.splitext(os.path.basename(path))[0]
+    requested = _saves_requested.get(os.path.normcase(name))
+    if requested is None:
+        return False
+    try:
+        return os.path.getmtime(path) >= requested - _MTIME_SLACK_SECONDS
+    except OSError:
+        return False
 
 
 async def save_game(conn: GameConnection, name: str) -> str:
     """Create a named save. Used for MCP per-turn autosaves."""
+    import os
+    import time
+
+    _saves_requested.setdefault(os.path.normcase(name), time.time())
     lines = await conn.execute_write(
         f"local gf = {{}}; "
         f"gf.Name = {lq.lua_str(name)}; "
@@ -289,28 +312,31 @@ async def save_game(conn: GameConnection, name: str) -> str:
         f"gf.IsAutosave = false; "
         f"gf.IsQuicksave = false; "
         f"Network.SaveGame(gf); "
-        f'print("OK|" .. gf.Name); '
+        f"print({lq.lua_str('OK|' + name)}); "
         f'print("{lq.SENTINEL}")'
     )
     if any("OK|" in l for l in lines):
-        _saved_this_run.add(name)
         return f"Saved: {name}"
     return f"Save may have failed: {' '.join(lines)}"
 
 
 def cleanup_old_autosaves(keep: int = 5) -> None:
-    """Delete this run's MCP autosaves older than the most recent `keep`."""
+    """Delete MCP autosaves older than the most recent `keep` saves.
+
+    Only saves written by this server process are counted and deleted, so
+    0_MCP_* saves left by earlier runs are never touched. With
+    CIV_MCP_PRUNE_OLD_SAVES=1 every 0_MCP_* save in the directory is in
+    scope instead (the benchmark harness sets this to keep disk use flat).
+    """
     import glob
     import os
 
     from .game_launcher import SINGLE_SAVE_DIR
 
     pattern = os.path.join(SINGLE_SAVE_DIR, "0_MCP_*.Civ6Save")
-    saves = [
-        p
-        for p in glob.glob(pattern)
-        if os.path.basename(p).removesuffix(".Civ6Save") in _saved_this_run
-    ]
+    saves = glob.glob(pattern)
+    if not prune_old_saves_enabled():
+        saves = [s for s in saves if _written_by_this_process(s)]
     if len(saves) <= keep:
         return
     saves.sort(key=os.path.getmtime, reverse=True)
@@ -320,6 +346,29 @@ def cleanup_old_autosaves(keep: int = 5) -> None:
             log.debug("Deleted old MCP autosave: %s", old)
         except OSError as e:
             log.debug("Failed to delete %s: %s", old, e)
+
+
+def clear_mcp_autosaves() -> int | None:
+    """Delete every 0_MCP_* save, whichever run wrote it. Returns the count.
+
+    Used by benchmark auto-boot so the main menu's "Continue Game" cannot
+    resume a previous run. Does nothing and returns None unless
+    CIV_MCP_PRUNE_OLD_SAVES=1.
+    """
+    import glob
+    import os
+
+    from .game_launcher import SINGLE_SAVE_DIR
+
+    if not prune_old_saves_enabled():
+        return None
+    stale = glob.glob(os.path.join(SINGLE_SAVE_DIR, "0_MCP_*.Civ6Save"))
+    for f in stale:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return len(stale)
 
 
 async def list_saves(conn: GameConnection) -> str:
@@ -431,7 +480,7 @@ async def load_save(conn: GameConnection, save_index: int) -> str:
         f'  print("ERR:NO_SAVE_LIST"); print("{lq.SENTINEL}"); return '
         f"end; "
         f"local fl = ExposedMembers.MCPSaveList; "
-        f"local idx = {save_index}; "
+        f"local idx = {lq.lua_int(save_index, 'save_index')}; "
         f"if idx < 1 or idx > #fl then "
         f'  print("ERR:INDEX_OUT_OF_RANGE|" .. #fl); print("{lq.SENTINEL}"); return '
         f"end; "
@@ -453,30 +502,74 @@ async def load_save(conn: GameConnection, save_index: int) -> str:
     return "Load command sent. Wait for game to reload."
 
 
-async def load_game_save(conn: GameConnection, save_name: str) -> str:
-    """Load a save by name — no list_saves() prerequisite.
+def lua_load_enabled(
+    platform: str | None = None, environ: Mapping[str, str] | None = None
+) -> bool:
+    """Whether load_game_save() may try Network.LoadGame before menu navigation.
 
-    Two-tier approach:
-    1. Lua: query save list, find by name, load in one async operation.
-    2. Filesystem: verify file exists, use OCR menu navigation (slow but
-       reliable — works for autosaves and quicksaves that Lua can't find).
+    Always true on Windows and macOS. On Linux it is true unless
+    CIV_MCP_LINUX_SKIP_LUA_LOAD is set, which restores the behaviour of going
+    straight to OCR menu navigation (see load_game_save for why).
+    """
+    platform = sys.platform if platform is None else platform
+    return not (
+        platform == "linux" and env_flag("CIV_MCP_LINUX_SKIP_LUA_LOAD", environ)
+    )
+
+
+def _load_marker_alive(lines: list[str]) -> bool:
+    """True if the Lua state that requested the load is still answering.
+
+    ``lines`` is the read-back of the marker the load callback sets. Seeing
+    it again means the game never left the session it was asked to leave.
+    """
+    return "MARKER|FOUND" in lines
+
+
+async def _lua_load_left_session(
+    conn: GameConnection, polls: int = 12, interval: float = 0.5
+) -> bool:
+    """After a load request, did the game leave the current session?
+
+    Returns False only if the requesting Lua state kept answering for the
+    whole window (LeaveGame/LoadGame did nothing at all). An error, a timeout
+    or a fresh Lua state all count as having left. This cannot tell a load in
+    progress from a game that dropped to the main menu without loading: both
+    simply have no InGame state.
     """
     import asyncio
 
-    save_name = save_name.removesuffix(".Civ6Save")
-    if (
-        not save_name
-        or "/" in save_name
-        or "\\" in save_name
-        or save_name.startswith(".")
-    ):
-        return f"Error: Invalid save name {save_name!r} — pass a bare name such as 0_MCP_0079."
-    # Tier 1: Lua query-match-load. UI.QuerySaveGameList may report Name with
-    # the ".Civ6Save" extension (seen on the Linux port), so match either form.
-    # An exact-name miss here was previously misread as Network.LoadGame not
-    # working on Linux (GitHub #16).
-    want = lq.lua_str(save_name)
-    want_ext = lq.lua_str(save_name + ".Civ6Save")
+    for _ in range(polls):
+        await asyncio.sleep(interval)
+        try:
+            lines = await conn.execute_write(
+                'print("MARKER|" .. tostring('
+                "ExposedMembers and ExposedMembers.MCPLoadResult)); "
+                f'print("{lq.SENTINEL}")',
+                timeout=2.0,
+            )
+        except Exception:
+            return True
+        if not _load_marker_alive(lines):
+            return True
+    return False
+
+
+async def _request_lua_load(conn: GameConnection, name: str) -> str | None:
+    """Ask the running game to find ``name`` in its save list and load it.
+
+    Returns "FOUND" (Network.LeaveGame + Network.LoadGame were called),
+    "NOT_FOUND", or None if the query could not run or never answered —
+    which is what happens at the main menu, where there is no InGame state.
+    """
+    import asyncio
+
+    from .game_launcher import SAVE_EXT
+
+    # The save list has been seen to report names both bare and with the
+    # extension, so accept either.
+    bare = lq.lua_str(name)
+    with_ext = lq.lua_str(name + SAVE_EXT)
     try:
         await conn.execute_write(
             f"if not ExposedMembers then ExposedMembers = {{}} end; "
@@ -486,7 +579,7 @@ async def load_game_save(conn: GameConnection, save_name: str) -> str:
             f"  UI.CloseFileListQuery(qid); "
             f"  LuaEvents.FileListQueryResults.Remove(OnResults); "
             f"  for i, s in ipairs(fileList) do "
-            f"    if s.Name == {want} or s.Name == {want_ext} then "
+            f"    if s.Name == {bare} or s.Name == {with_ext} then "
             f'      ExposedMembers.MCPLoadResult = "FOUND"; '
             f"      ExposedMembers.MCPLoadDone = true; "
             f"      Network.LeaveGame(); "
@@ -518,36 +611,86 @@ async def load_game_save(conn: GameConnection, save_name: str) -> str:
                 check = []
             # Network.LeaveGame() tears down the InGame state right after the
             # callback marks FOUND, so a poll that errors or gets no reply
-            # means the load is under way. Falling through to Tier 2 here
-            # used to kill the game that was already loading the save.
+            # means the load is under way. Reporting that as "never answered"
+            # sent load_game_save to the kill-and-relaunch tier, which killed
+            # the game that was already loading the save.
             if not any(line.startswith(("RESULT|", "PENDING")) for line in check):
-                return (
-                    f"Loading save: {save_name}. Game will reload — "
-                    f"wait ~10 seconds then call get_game_overview to verify."
-                )
+                return "FOUND"
             for line in check:
                 if line == "RESULT|FOUND":
-                    return (
-                        f"Loading save: {save_name}. Game will reload — "
-                        f"wait ~10 seconds then call get_game_overview to verify."
-                    )
+                    return "FOUND"
                 if line == "RESULT|NOT_FOUND":
-                    break  # fall through to Tier 2
-            else:
-                continue
-            break  # NOT_FOUND — try filesystem
-
-        log.info("Lua query did not find '%s', trying filesystem", save_name)
+                    return "NOT_FOUND"
     except Exception:
         log.debug("Lua load_game_save failed", exc_info=True)
+    return None
+
+
+async def load_game_save(conn: GameConnection, save_name: str) -> str:
+    """Load a save by name — no list_saves() prerequisite.
+
+    ``save_name`` may be given with or without the ``.Civ6Save`` extension.
+
+    Two-tier approach:
+    1. Lua: query save list, find by name, load in one async operation.
+       Needs a game in progress; there is no InGame Lua state at the main
+       menu, so from there this tier is skipped.
+    2. Filesystem: verify file exists, then OCR menu navigation — directly
+       from the main menu, or after killing and relaunching the game if one
+       is in progress (slow, but does not depend on the Lua save list).
+
+    Linux: the Lua tier was disabled outright in 81f5a4e after benchmark
+    runs saw it report FOUND and the game then not load the save. Issue #16
+    reports the opposite on another Linux install: the save list returned
+    names with the extension, so the match never succeeded and
+    Network.LoadGame was never reached; matching with the extension loaded
+    the save. Neither observation has been reproduced since. So on Linux
+    the Lua tier is tried, but if the game is still in the old session
+    afterwards it falls back to tier 2, and CIV_MCP_LINUX_SKIP_LUA_LOAD=1
+    (set by the benchmark harness) skips it as before.
+    """
+    from .game_launcher import SAVE_EXT, bare_save_name, save_name_error
+
+    save_name = bare_save_name(save_name)
+    if error := save_name_error(save_name):
+        return error
+    on_linux = sys.platform == "linux"
+
+    if lua_load_enabled():
+        # Tier 1: Lua query-match-load
+        status = await _request_lua_load(conn, save_name)
+        if status == "FOUND" and not on_linux:
+            return (
+                f"Loading save: {save_name}. Game will reload — "
+                f"wait ~10 seconds then call get_game_overview to verify."
+            )
+        if status == "FOUND":
+            if await _lua_load_left_session(conn):
+                return (
+                    f"Load requested for save: {save_name}. The game left the "
+                    f"current session — wait ~10 seconds then call "
+                    f"get_game_overview to verify. If the game is at the main "
+                    f'menu instead, call load_save_from_menu("{save_name}").'
+                )
+            log.warning(
+                "Linux: Lua load of '%s' had no effect, using OCR nav", save_name
+            )
+        else:
+            log.info("Lua query did not load '%s', trying filesystem", save_name)
+    else:
+        log.info(
+            "Linux: Lua load skipped (CIV_MCP_LINUX_SKIP_LUA_LOAD), "
+            "using OCR nav for '%s'",
+            save_name,
+        )
 
     # Tier 2: Filesystem verify + OCR menu load
     import os
 
     from .game_launcher import SAVE_DIR, SINGLE_SAVE_DIR
 
-    auto_path = os.path.join(SAVE_DIR, f"{save_name}.Civ6Save")
-    single_path = os.path.join(SINGLE_SAVE_DIR, f"{save_name}.Civ6Save")
+    auto_path = os.path.join(SAVE_DIR, f"{save_name}{SAVE_EXT}")
+    single_path = os.path.join(SINGLE_SAVE_DIR, f"{save_name}{SAVE_EXT}")
 
     if not os.path.exists(auto_path) and not os.path.exists(single_path):
         return (
@@ -555,9 +698,9 @@ async def load_game_save(conn: GameConnection, save_name: str) -> str:
             f"Check the name and try list_saves() to see available saves."
         )
 
-    # File exists but Lua couldn't find it — use OCR menu navigation.
+    # File exists but the Lua tier did not load it — use OCR menu navigation.
     # If we're at the main menu (no GameCore), navigate directly without
-    # restarting. Only restart_and_load if we're in-game.
+    # restarting. In-game this kills and relaunches the game.
     from . import game_launcher
 
     if conn.gamecore_index is None:

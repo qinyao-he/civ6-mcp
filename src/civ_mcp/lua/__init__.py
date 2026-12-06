@@ -17,13 +17,13 @@ works identically to the old monolithic ``lua_queries`` module.
 """
 
 # Re-export helpers & sentinel
-from civ_mcp.lua._helpers import SENTINEL, lua_str  # noqa: F401
-from civ_mcp.lua.espionage import (  # noqa: F401
-    build_get_spies_query,
-    build_spy_escape_route,
-    build_spy_mission,
-    build_spy_travel,
-    parse_spies_response,
+from civ_mcp.lua._helpers import (  # noqa: F401
+    SENTINEL,
+    UNSUPPORTED_PREFIX,
+    lua_ident,
+    lua_int,
+    lua_str,
+    raise_if_unsupported,
 )
 from civ_mcp.lua.cities import (  # noqa: F401
     build_cities_query,
@@ -39,6 +39,13 @@ from civ_mcp.lua.cities import (  # noqa: F401
     parse_cities_response,
     parse_city_production_response,
     parse_pillage_scan,
+)
+from civ_mcp.lua.congress import (  # noqa: F401
+    build_congress_submit,
+    build_congress_vote,
+    build_register_wc_voter,
+    build_world_congress_query,
+    parse_world_congress_response,
 )
 from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_check_diplomacy_session_state,
@@ -66,17 +73,10 @@ from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_war_close_session,
     build_dismiss_diplomacy_view,
     parse_deal_options_response,
-    parse_test_trade_response,
     parse_diplomacy_response,
     parse_diplomacy_sessions,
     parse_pending_deals_response,
-)
-from civ_mcp.lua.congress import (  # noqa: F401
-    build_congress_submit,
-    build_congress_vote,
-    build_register_wc_voter,
-    build_world_congress_query,
-    parse_world_congress_response,
+    parse_test_trade_response,
 )
 from civ_mcp.lua.economy import (  # noqa: F401
     build_make_trade_route,
@@ -87,15 +87,12 @@ from civ_mcp.lua.economy import (  # noqa: F401
     parse_trade_destinations_response,
     parse_trade_routes_response,
 )
-from civ_mcp.lua.great_people import (  # noqa: F401
-    build_activate_great_person,
-    build_gp_advisor_query,
-    build_great_people_query,
-    build_patronize_great_person,
-    build_recruit_great_person,
-    build_reject_great_person,
-    parse_gp_advisor_response,
-    parse_great_people_response,
+from civ_mcp.lua.espionage import (  # noqa: F401
+    build_get_spies_query,
+    build_spy_escape_route,
+    build_spy_mission,
+    build_spy_travel,
+    parse_spies_response,
 )
 from civ_mcp.lua.governance import (  # noqa: F401
     build_appoint_governor,
@@ -119,6 +116,16 @@ from civ_mcp.lua.governance import (  # noqa: F401
     parse_governors_response,
     parse_policies_response,
     parse_unit_promotions_response,
+)
+from civ_mcp.lua.great_people import (  # noqa: F401
+    build_activate_great_person,
+    build_gp_advisor_query,
+    build_great_people_query,
+    build_patronize_great_person,
+    build_recruit_great_person,
+    build_reject_great_person,
+    parse_gp_advisor_response,
+    parse_great_people_response,
 )
 from civ_mcp.lua.map import (  # noqa: F401
     build_district_advisor_query,
@@ -153,15 +160,14 @@ from civ_mcp.lua.map import (  # noqa: F401
 # Re-export all models
 from civ_mcp.lua.models import (  # noqa: F401
     AgendaInfo,
-    AppointedGovernor,
     AgentExtras,
+    AppointedGovernor,
+    BeliefInfo,
     BuilderInfo,
     BuilderTask,
-    CityRow,
-    DiarySnapshot,
-    BeliefInfo,
     CityInfo,
     CityReligionInfo,
+    CityRow,
     CitySnapshot,
     CityStateInfo,
     CivicOption,
@@ -174,6 +180,7 @@ from civ_mcp.lua.models import (  # noqa: F401
     DedicationChoice,
     DedicationStatus,
     DemographicEntry,
+    DiarySnapshot,
     DiplomacyChoice,
     DiplomacyModifier,
     DiplomacySession,
@@ -193,8 +200,8 @@ from civ_mcp.lua.models import (  # noqa: F401
     LockedCivic,
     LockedTech,
     NearbyResource,
-    OwnershipDelta,
     OwnedResource,
+    OwnershipDelta,
     PantheonStatus,
     PathingEstimate,
     PendingDeal,
@@ -213,6 +220,7 @@ from civ_mcp.lua.models import (  # noqa: F401
     RivalSnapshot,
     ScoreEntry,
     SettleCandidate,
+    SpaceProject,
     SpyInfo,
     StaticMapDump,
     StaticMapTile,
@@ -233,12 +241,11 @@ from civ_mcp.lua.models import (  # noqa: F401
     UnitInfo,
     UnitPromotionStatus,
     UnitUpgradeInfo,
-    SpaceProject,
     VictoryPlayerProgress,
     VictoryProgress,
     VisibleCity,
-    WorldCongressStatus,
     WonderPlacement,
+    WorldCongressStatus,
 )
 from civ_mcp.lua.notifications import (  # noqa: F401
     BLOCKING_TOOL_MAP,
@@ -285,26 +292,26 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_attack_followup_query,
     build_attack_unit,
     build_automate_explore,
+    build_build_route,
     build_builder_tasks_query,
     build_combat_estimate_query,
     build_delete_unit,
+    build_fog_neighbor_query,
     build_fortify_remaining_units,
     build_fortify_unit,
     build_heal_unit,
-    build_build_route,
     build_improve_tile,
     build_list_unit_abilities,
+    build_move_unit,
     build_pathing_estimate_query,
     build_post_move_visibility_query,
     build_remove_feature,
     build_remove_improvement,
     build_repair_improvement,
     build_sacrifice_builder_charges,
-    build_move_unit,
     build_skip_remaining_units,
     build_skip_unit,
     build_sleep_unit,
-    build_fog_neighbor_query,
     build_threat_scan_query,
     build_unit_ability,
     build_unit_position_query,

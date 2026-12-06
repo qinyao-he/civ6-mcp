@@ -94,6 +94,40 @@ else:
     SAVE_DIR = ""
     SINGLE_SAVE_DIR = ""
 
+SAVE_EXT = ".Civ6Save"
+
+
+def bare_save_name(name: str) -> str:
+    """Drop one trailing ``.Civ6Save`` (any letter case) from a save name.
+
+    Tools take save names without the extension, but the game's own save
+    list may report them with it, and people paste file names.
+    """
+    if name.lower().endswith(SAVE_EXT.lower()):
+        return name[: -len(SAVE_EXT)]
+    return name
+
+
+def save_name_error(name: str) -> str | None:
+    """Why ``name`` cannot be used as a save name, or None if it can.
+
+    Save names are joined onto the save directories to look for the file,
+    so they must be a file name and nothing else: no directory separators,
+    no drive, not ``.`` or ``..``.
+    """
+    if (
+        not name
+        or name in (".", "..")
+        or any(c in name for c in "/\\\x00")
+        or os.path.splitdrive(name)[0]
+    ):
+        return (
+            f"Error: {name!r} is not a valid save name — give the save's "
+            f"name as shown by list_saves, not a path."
+        )
+    return None
+
+
 # How long to wait after kill for Steam to deregister the game
 _KILL_SETTLE_SECONDS = 10
 # How long to wait for game process to appear after launch
@@ -458,9 +492,11 @@ def _find_game_exe_win32() -> str | None:
     if not os.path.exists(vdf_path):
         return None
 
-    # Parse VDF to find library paths containing app 289070
+    # Parse VDF to find library paths containing app 289070.
+    # Steam writes it as UTF-8; the locale default mangles (or fails on)
+    # library paths with non-ASCII characters.
     try:
-        with open(vdf_path, "r") as f:
+        with open(vdf_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
     except OSError:
         return None
@@ -1775,7 +1811,8 @@ def _bring_to_front(pid: int | None = None) -> None:
             _find_game_window().
     """
     if sys.platform == "win32":
-        return _bring_to_front_win32()
+        _bring_to_front_win32()
+        return
     if sys.platform == "linux":
         return _bring_to_front_linux()
     if sys.platform != "darwin":
@@ -1811,12 +1848,16 @@ def _bring_to_front(pid: int | None = None) -> None:
     log.warning("Could not confirm window focus after 3 attempts")
 
 
-def _bring_to_front_win32() -> None:
-    """Bring the game window to foreground on Windows.
+def _bring_to_front_win32() -> bool:
+    """Bring the game window to foreground on Windows. Returns success.
 
     Uses the thread-attach trick to bypass Windows' foreground lock:
     attach our thread to the foreground window's thread, then call
     SetForegroundWindow, then detach.
+
+    A click sent while another window is in front only activates the game;
+    the fullscreen game swallows it. So callers click only after this
+    confirms the game is the foreground window.
     """
     import ctypes
     import win32gui
@@ -1824,33 +1865,44 @@ def _bring_to_front_win32() -> None:
     win = _find_game_window_win32()
     if win is None:
         log.debug("Cannot bring to front: no game window found")
-        return
+        return False
 
     hwnd = win.window_id
     user32 = ctypes.windll.user32
 
     # If already foreground, nothing to do
     if user32.GetForegroundWindow() == hwnd:
-        return
+        return True
 
     try:
-        # Attach our thread to the foreground window's thread
+        # Attach our thread to the foreground window's thread.
+        # GetCurrentThreadId is a kernel32 export; looking it up on user32
+        # raised AttributeError here, so SetForegroundWindow never ran.
         fg_thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
-        our_thread = user32.GetCurrentThreadId()
+        our_thread = ctypes.windll.kernel32.GetCurrentThreadId()
         attached = False
         if fg_thread != our_thread:
             attached = user32.AttachThreadInput(our_thread, fg_thread, True)
-
-        # Restore if minimized, then bring to front
-        SW_RESTORE = 9
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
-
-        if attached:
-            user32.AttachThreadInput(our_thread, fg_thread, False)
+        try:
+            # Restore if minimized, then bring to front. Called through
+            # ctypes: pywin32's wrapper raises "handle is invalid" even when
+            # the window does come to front. The check below decides.
+            SW_RESTORE = 9
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(our_thread, fg_thread, False)
     except Exception:
-        log.debug("Could not bring window to front (non-fatal)")
+        log.warning("Could not bring the game window to front", exc_info=True)
+        return False
+
+    time.sleep(0.2)
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    log.warning("Game window is still not in front after SetForegroundWindow")
+    return False
 
 
 def _bring_to_front_linux() -> None:
@@ -1891,7 +1943,11 @@ def _wait_for_text(
             results = _ocr_fullscreen()
             focused = False
         else:
-            if not focused:
+            # Windows reads the game window without it being in front, and
+            # SetForegroundWindow while DX12 is loading a save can crash the
+            # renderer (see _navigate_to_save_sync). Focus there only right
+            # before a click, in _click_text.
+            if not focused and sys.platform != "win32":
                 _bring_to_front(pid=win.pid)
                 time.sleep(0.3)
                 focused = True
@@ -1939,6 +1995,68 @@ def _wait_for_text(
             target,
             elapsed,
         )
+    return None
+
+
+# Text on Civ VI's startup splash, which waits for a click on "Continue"
+_STARTUP_SPLASH_CONTINUE = "Continue"
+
+
+def _wait_for_main_menu(
+    timeout: int = 240, interval: float = 1.5
+) -> tuple[str, int, int, int, int] | None:
+    """Wait for the main menu's "Single Player", clicking through the splash.
+
+    On a cold start Civ VI shows a copyright splash with a small "Continue"
+    button, and stays there until it is clicked. Waiting for "Single Player"
+    alone times out on it. "Continue" is matched exactly, and only while
+    "Single Player" is absent, so it cannot hit "CONTINUE GAME" on the leader
+    screen or a word inside the legal text.
+    """
+    _require_gui_deps()
+    if sys.platform != "win32":
+        # mss and Quartz capture the screen, so the game must be on top. On
+        # Windows the capture reads the window itself (see _wait_for_text).
+        _bring_to_front()
+    start = time.time()
+    splash_clicks = 0
+    results: list[tuple[str, int, int, int, int]] = []
+    while time.time() - start < timeout:
+        win = _find_game_window()
+        try:
+            results = _ocr_game_window(win) if win else _ocr_fullscreen()
+        except RuntimeError:
+            results = _ocr_fullscreen()
+
+        menu = _find_text(results, "Single Player", exact=True)
+        if menu:
+            log.info("Main menu reached after %.0fs", time.time() - start)
+            return menu
+
+        splash = _find_text(results, _STARTUP_SPLASH_CONTINUE, exact=True)
+        if splash and splash_clicks < 3:
+            _text, x, y, _w, _h = splash
+            log.info(
+                "Startup splash: clicking 'Continue' at (%d,%d) after %.0fs",
+                x,
+                y,
+                time.time() - start,
+            )
+            _bring_to_front()
+            time.sleep(0.3)
+            _click(x, y)
+            splash_clicks += 1
+            time.sleep(3)
+            continue
+        time.sleep(interval)
+
+    seen = ", ".join(f"'{t}'" for t, *_ in results[:20])
+    log.warning(
+        "Main menu not reached after %ds. Last OCR saw %d items: %s",
+        timeout,
+        len(results),
+        seen,
+    )
     return None
 
 
@@ -2128,14 +2246,27 @@ def _navigate_to_save_sync(save_name: str, tab: str | None = "Autosaves") -> str
         _click_aspyr_launcher_sync()
 
     log.info("[1/7] Waiting for main menu (Single Player)...")
-    if not _click_text("Single Player", timeout=90, exact=True, post_delay=0.5):
+    if _wait_for_main_menu() is None:
         return "FAILED: Could not find 'Single Player' on main menu. Is the game at the main menu?"
+    if not _click_text("Single Player", timeout=10, exact=True, post_delay=0.5):
+        return "FAILED: 'Single Player' disappeared before it could be clicked."
     steps.append("Clicked Single Player")
 
     log.info("[2/7] Clicking 'Load Game'...")
     # y_offset nudges the click down from bbox center to avoid hitting
     # "Resume Game" directly above in the tightly-packed single player menu.
-    if not _click_text("Load Game", timeout=5, exact=True, post_delay=0.5, y_offset=15):
+    load_clicked = _click_text(
+        "Load Game", timeout=5, exact=True, post_delay=0.5, y_offset=15
+    )
+    if not load_clicked and _click_text(
+        "Single Player", timeout=3, exact=True, post_delay=0.5
+    ):
+        # Still on the main menu: the first click only activated the window.
+        log.info("Single Player click had no effect; clicked it again")
+        load_clicked = _click_text(
+            "Load Game", timeout=5, exact=True, post_delay=0.5, y_offset=15
+        )
+    if not load_clicked:
         return "FAILED: Could not find 'Load Game' button."
     steps.append("Clicked Load Game")
 
@@ -2318,6 +2449,9 @@ async def load_save_from_menu(save_name: str | None = None) -> str:
         save_name = get_latest_autosave()
         if save_name is None:
             return "No autosaves found in save directory."
+    save_name = bare_save_name(save_name)
+    if error := save_name_error(save_name):
+        return error
 
     # The Load Game screen shows regular saves by default.
     # "Autosaves" is a checkbox filter — only check it for autosaves.
@@ -2348,6 +2482,10 @@ async def restart_and_load(save_name: str | None = None) -> str:
     This is the recommended tool for recovering from game hangs.
     Takes 60-120 seconds total.
     """
+    # A name that can never match a save: say so before killing anything.
+    if save_name is not None:
+        if error := save_name_error(bare_save_name(save_name)):
+            return error
     # The reload step needs the GUI deps. Check before killing: without them
     # the relaunched game sits at the main menu and nobody can load the save.
     try:

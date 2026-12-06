@@ -37,7 +37,8 @@ def test_load_game_save_uses_lua_tier_and_matches_extension(monkeypatch, platfor
 
     result = asyncio.run(game_lifecycle.load_game_save(conn, "0_MCP_0079.Civ6Save"))
 
-    assert result.startswith("Loading save: 0_MCP_0079.")
+    # Linux words it "Load requested for save: ..." after checking the session
+    assert "save: 0_MCP_0079." in result and not result.startswith("Error")
     assert 's.Name == "0_MCP_0079" or s.Name == "0_MCP_0079.Civ6Save"' in conn.sent[0]
 
 
@@ -51,11 +52,11 @@ def test_load_game_save_quotes_stay_data(monkeypatch):
     assert ok(conn.sent[0])
 
 
-@pytest.mark.parametrize("name", ["../secret", "a/b", "a\\b", "", ".hidden"])
+@pytest.mark.parametrize("name", ["../secret", "a/b", "a\\b", "", ".."])
 def test_load_game_save_rejects_path_like_names(name):
     conn = _RecordingConn([])
     result = asyncio.run(game_lifecycle.load_game_save(conn, name))
-    assert result.startswith("Error: Invalid save name")
+    assert result.startswith("Error:") and "save name" in result
     assert conn.sent == []
 
 
