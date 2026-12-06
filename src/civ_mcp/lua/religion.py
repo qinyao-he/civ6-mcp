@@ -238,16 +238,29 @@ if unit:GetMovesRemaining() <= 0 then
 end
 local opRow = GameInfo.UnitOperations["UNITOPERATION_SPREAD_RELIGION"]
 if not opRow then {_bail("ERR:CANNOT_SPREAD|UNITOPERATION_SPREAD_RELIGION not found in GameInfo")} end
-local params = {{}}
-params[UnitOperationTypes.PARAM_X] = ux
-params[UnitOperationTypes.PARAM_Y] = uy
-local canStart = UnitManager.CanStartOperation(unit, opRow.Hash, nil, params, true)
-if not canStart then
-    {_bail_lua('"ERR:CANNOT_SPREAD|Cannot spread religion here (" .. ux .. "," .. uy .. "). Must be in or adjacent to a city with a different majority religion."')}
+-- The spread hits the city that owns the unit's tile. Check and send it the
+-- way UnitPanel does (real check, no target params): the old check passed
+-- PARAM_X/Y and said yes on tiles where nothing happened (Maya T84).
+local target = nil
+pcall(function() target = Cities.GetPlotPurchaseCity(Map.GetPlot(ux, uy)) end)
+if not target then
+    {_bail_lua('"ERR:CANNOT_SPREAD|(" .. ux .. "," .. uy .. ") belongs to no city. Move the unit onto a tile inside the borders of the target city (or the city itself)."')}
 end
-UnitManager.RequestOperation(unit, opRow.Hash, params)
-local newCharges = unit:GetSpreadCharges()
-print("OK:RELIGION_SPREAD|" .. Locale.Lookup(unit:GetName()) .. " spread religion at " .. ux .. "," .. uy .. " (charges remaining: " .. newCharges .. ")")
+local tName = Locale.Lookup(target:GetName())
+local resFlag = (OperationResultsTypes and OperationResultsTypes.NO_TARGETS) or true
+local okC, canStart, res = pcall(function() return UnitManager.CanStartOperation(unit, opRow.Hash, nil, false, resFlag) end)
+if not (okC and canStart) then
+    local why = {{}}
+    pcall(function()
+        if type(res) == "table" and res[UnitOperationResults.FAILURE_REASONS] then
+            for _, r in ipairs(res[UnitOperationResults.FAILURE_REASONS]) do why[#why+1] = Locale.Lookup(r) end
+        end
+    end)
+    local whyStr = #why > 0 and table.concat(why, "; ") or "the city may already follow this religion, or the unit cannot act here"
+    {_bail_lua('"ERR:CANNOT_SPREAD|Cannot spread religion to " .. tName .. " from (" .. ux .. "," .. uy .. "): " .. whyStr')}
+end
+UnitManager.RequestOperation(unit, opRow.Hash)
+print("OK:RELIGION_SPREAD|" .. Locale.Lookup(unit:GetName()) .. " spreading religion into " .. tName .. " from " .. ux .. "," .. uy .. " (charges before: " .. charges .. ")")
 print("{SENTINEL}")
 """
 

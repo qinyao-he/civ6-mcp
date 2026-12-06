@@ -85,7 +85,7 @@ print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 
 
-def build_set_policies(assignments: dict[int, str]) -> str:
+def build_set_policies(assignments: dict[int, str], pay_gold: bool = False) -> str:
     """Set policy cards in government slots (InGame context).
 
     assignments maps slot_index -> policy_type string.
@@ -100,6 +100,12 @@ def build_set_policies(assignments: dict[int, str]) -> str:
     it is only consulted for cards that are not slotted yet. A card that is being
     moved is checked against the slot table instead, and its old slot is added to
     clearList, the same as dragging a card between slots in the UI.
+
+    Changes are free on the turn a civic completes or while a slot is empty
+    (GovernmentScreen.IsAbleToChangePolicies); otherwise the screen's Unlock
+    button pays GetCostToUnlockPolicies() gold via UNLOCK_POLICIES. That op used
+    to be sent every time, silently paying ~230 gold for mid-civic swaps (Maya
+    T119); now it is only sent when a payment is due AND pay_gold is set.
     """
     want = {
         int(slot): (None if pol.upper() == "NONE" else pol)
@@ -149,12 +155,26 @@ for s, pType in pairs(assign) do
         addList[s] = pe.Hash
     end
 end
-UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}})
+local free, cost = false, 0
+pcall(function()
+    free = (pCulture:CivicCompletedThisTurn() or pCulture:GetNumPolicySlotsOpen() > 0)
+        and not pCulture:PolicyChangeMade()
+end)
+pcall(function() cost = pCulture:GetCostToUnlockPolicies() or 0 end)
+local paid = 0
+if not free and cost > 0 then
+    if not {"true" if pay_gold else "false"} then
+        {_bail_lua('"ERR:COSTS_GOLD|Changing policies now costs " .. cost .. " gold (free on the turn a civic completes, or while a slot is empty). Call set_policies again with pay_gold=True to pay, or wait for the next civic."')}
+    end
+    UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}})
+    paid = cost
+end
 local clearList = {{}}
 for s in pairs(clearSet) do table.insert(clearList, s) end
 pCulture:RequestPolicyChanges(clearList, addList)
 local note = #moved > 0 and (" Moved: " .. table.concat(moved, "; ") .. ".") or ""
-print("OK:POLICIES_SET|Policies updated." .. note .. " Use get_policies to verify.")
+local paidNote = paid > 0 and (" Paid " .. paid .. " gold to unlock policy changes.") or ""
+print("OK:POLICIES_SET|Policies updated." .. note .. paidNote .. " Use get_policies to verify.")
 print("{SENTINEL}")
 """
 
@@ -233,6 +253,12 @@ local pGovs = Players[me]:GetGovernors()
 if not pGovs:CanAppoint() then {_bail("ERR:CANNOT_APPOINT|No governor points available")} end
 local gov = GameInfo.Governors["{governor_type}"]
 if gov == nil then {_bail(f"ERR:GOVERNOR_NOT_FOUND|{governor_type}")} end
+-- Same filters as GovernorPanel: CanAppoint() is only "a point is free"; a
+-- secret-society governor stays locked until the society is joined (Maya T79).
+local okH, has = pcall(function() return pGovs:HasGovernor(gov.Hash) end)
+if okH and has then {_bail(f"ERR:ALREADY_APPOINTED|{governor_type} is already appointed — use promote_governor / assign_governor")} end
+local okE, ever = pcall(function() return pGovs:CanEverAppointGovernor(gov.Hash) end)
+if okE and ever == false then {_bail(f"ERR:GOVERNOR_LOCKED|{governor_type} cannot be appointed by this player (secret-society governors unlock when you join that society)")} end
 if PlayerOperations.APPOINT_GOVERNOR == nil then {_bail("ERR:API_MISSING|PlayerOperations.APPOINT_GOVERNOR is nil")} end
 if PlayerOperations.PARAM_GOVERNOR_TYPE == nil then {_bail("ERR:API_MISSING|PlayerOperations.PARAM_GOVERNOR_TYPE is nil")} end
 local prePts = pGovs:GetGovernorPointsSpent()

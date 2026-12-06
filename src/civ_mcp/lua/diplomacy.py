@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from civ_mcp.lua._helpers import (
     _LUA_DIPLO_HOOK,
     SENTINEL,
@@ -54,6 +56,10 @@ local function __dealItemDesc(item)
     elseif t == DealItemTypes.GREATWORK then
         local n = item:GetValueTypeNameID()
         return "GREAT_WORK", n and Locale.Lookup(n) or "Great Work"
+    elseif DealItemTypes.CAPTIVE and t == DealItemTypes.CAPTIVE then
+        -- A captured spy being returned (DiplomacyDealView: ICON_UNIT_SPY)
+        local n = item:GetValueTypeNameID()
+        return "CAPTIVE", "Captured spy" .. (n and (": " .. Locale.Lookup(n)) or "")
     end
     return "UNKNOWN", "Unknown item"
 end"""
@@ -103,6 +109,7 @@ local function __printDealItems(deal, me)
         elseif itype == DealItemTypes.FAVOR then typeName = "FAVOR"
         elseif itype == DealItemTypes.CITIES then typeName = "CITY"
         elseif itype == DealItemTypes.GREATWORK then typeName = "GREAT_WORK"
+        elseif DealItemTypes.CAPTIVE and itype == DealItemTypes.CAPTIVE then typeName = "CAPTIVE"
         end
         print("ITEM|" .. fromTag .. "|" .. typeName .. "|" .. (item:GetAmount() or 0) .. "|" .. (item:GetDuration() or 0) .. "|" .. vid .. "|" .. sid2)
     end
@@ -774,14 +781,26 @@ def _lua_deal_item(from_var: str, item: dict) -> str:
             f"if gi then gi:SetAmount({amount}) gi:SetDuration({duration}) end end"
         )
     elif t == "RESOURCE":
+        # Same steps as DiplomacyDealView (GS): add with duration 30, then set the
+        # amount, clipped to GetMaxAmount (what the giver can actually spare).
+        # Strategic resources take any amount; luxuries are effectively 1.
         res_name = item["name"]
-        res_amount = item.get("amount", 1)
+        tag = re.sub(r"[^A-Za-z0-9_]", "", res_name)  # safe inside NOTE strings
+        res_amount = max(1, int(item.get("amount", 1)))
         res_duration = item.get("duration", 30)
         return (
             f"do local res = GameInfo.Resources[{lua_str(res_name)}] "
-            f"if res then local ri = deal:AddItemOfType(DealItemTypes.RESOURCES, {from_var}) "
-            f"if ri then ri:SetValueType(res.Index) ri:SetAmount({res_amount}) "
-            f"ri:SetDuration({res_duration}) end end end"
+            f'if not res then print("NOTE|unknown resource {tag}") '
+            f"else local ri = deal:AddItemOfType(DealItemTypes.RESOURCES, {from_var}) "
+            f"if ri then ri:SetValueType(res.Index) ri:SetDuration({res_duration}) "
+            f"local want = {res_amount} local mx = nil "
+            f"pcall(function() mx = ri:GetMaxAmount() end) "
+            f"if mx and mx < 1 then "
+            f'print("NOTE|{tag}: none available to trade from this side") '
+            f"elseif mx and want > mx then "
+            f'print("NOTE|{tag}: asked for " .. want .. ", only " .. mx .. " available; using " .. mx) '
+            f"want = mx end "
+            f"ri:SetAmount(want) end end end"
         )
     elif t == "FAVOR":
         return (

@@ -48,7 +48,7 @@ pcall(function()
     end
 end)
 for tech in GameInfo.Technologies() do
-    if te:CanResearch(tech.Index) and not te:HasTech(tech.Index) then
+    if te:CanResearch(tech.Index) and (tech.Repeatable or not te:HasTech(tech.Index)) then
         local cost = te:GetResearchCost(tech.Index)
         local progress = te:GetResearchProgress(tech.Index)
         local turns = te:GetTurnsToResearch(tech.Index)
@@ -99,7 +99,7 @@ end
 local eraLookup = {}
 for e in GameInfo.Eras() do eraLookup[e.EraType] = e.Index end
 for civic in GameInfo.Civics() do
-    if not cu:HasCivic(civic.Index) then
+    if civic.Repeatable or not cu:HasCivic(civic.Index) then
         local civicEra = eraLookup[civic.EraType] or 99
         if civicEra <= curEra + 2 then
             local canProgress = true
@@ -195,12 +195,12 @@ def _build_set_ingame(
     player_method = "GetTechs" if "Tech" in gi_table else "GetCulture"
     return f"""
 local id = Game.GetLocalPlayer()
-local idx = nil
+local idx, repeatable = nil, false
 for row in GameInfo.{gi_table}() do
-    if row.{type_field} == "{name}" then idx = row.Index; break end
+    if row.{type_field} == "{name}" then idx = row.Index; repeatable = row.Repeatable; break end
 end
 if idx == nil then {_bail(f"ERR:{err_label}_NOT_FOUND|{name}")} end
-if Players[id]:{player_method}():{has_method}(idx) then
+if not repeatable and Players[id]:{player_method}():{has_method}(idx) then
     {_bail(f"ERR:ALREADY_COMPLETED|{name} is already researched")}
 end
 local params = {{}}
@@ -274,12 +274,12 @@ end"""
     completed_method = "GetTechs" if "Tech" in gi_table else "GetCulture"
     return f"""
 local id = Game.GetLocalPlayer()
-local idx = nil
+local idx, repeatable = nil, false
 for row in GameInfo.{gi_table}() do
-    if row.{type_field} == "{name}" then idx = row.Index; break end
+    if row.{type_field} == "{name}" then idx = row.Index; repeatable = row.Repeatable; break end
 end
 if idx == nil then {_bail(f"ERR:{err_label}_NOT_FOUND|{name}")} end
-if Players[id]:{completed_method}():{has_method}(idx) then
+if not repeatable and Players[id]:{completed_method}():{has_method}(idx) then
     {_bail(f"ERR:ALREADY_COMPLETED|{name} is already researched")}
 end
 Players[id]:{player_method}():{setter}(idx){verify}

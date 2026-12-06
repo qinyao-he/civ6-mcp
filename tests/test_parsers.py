@@ -413,3 +413,30 @@ class TestParseEndTurnBlocking:
 
     def test_empty_lines(self):
         assert parse_end_turn_blocking([]) == []
+
+
+def test_victory_shows_finished_space_projects_and_expedition_flight():
+    # Live T179: satellite/moon/Mars done and the expedition flying, but the
+    # report showed 0 VP, "[UNLOCKED]" projects and an Offworld Mission gate.
+    from civ_mcp.lua.victory import parse_victory_progress_response
+    from civ_mcp.narrate import narrate_victory_progress
+
+    lines = [
+        "PLAYER|0|Korea|1230|12|50|5|0|968|72|40|0|186|false|10|527.0|131.0|150.0",
+        "SPACE|Korea|4|12/50",
+        "SPACEPROJ|PROJECT_LAUNCH_EARTH_SATELLITE|Earth Satellite|completed|0|0|0|TECH_ROCKETRY|true|",
+        "SPACEPROJ|PROJECT_LAUNCH_MOON_LANDING|Moon Landing|completed|0|0|0|TECH_SATELLITES|true|",
+        "SPACEPROJ|PROJECT_LAUNCH_MARS_BASE|Mars Base|completed|0|0|0|TECH_NANOTECHNOLOGY|true|",
+        "SPACEPROJ|PROJECT_LAUNCH_EXOPLANET_EXPEDITION|Exoplanet Expedition|completed|0|0|0|TECH_SMART_MATERIALS|true|",
+        "SPACEFLIGHT|12|4|50",
+        "VENABLED|VICTORY_TECHNOLOGY",
+    ]
+    vp = parse_victory_progress_response(lines)
+    text = narrate_victory_progress(vp)
+    assert "[DONE] Mars Base" in text
+    assert "12/50 light-years" in text
+    assert (
+        "EXPEDITION IN FLIGHT: 12/50 light-years (+4/turn, ~10 turns to arrival)"
+        in text
+    )
+    assert "Offworld" not in text

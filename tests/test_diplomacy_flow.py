@@ -183,3 +183,43 @@ def test_stale_incoming_deal_not_shown_for_non_deal_session():
         "City: LOC_CITY_CAIRO",
         "AGREEMENT_13",
     ]
+
+
+# --- Maya game (T166): strategic resources in any quantity -------------------
+
+
+def test_strategic_amount_is_sent_and_clipped_to_what_they_can_spare():
+    conn = FakeConn()
+    conn.rt.execute("MOCK.max_amount = { [7] = 5 }")  # they can spare 5 coal
+    gs = GameState(conn)
+    res = asyncio.run(
+        gs.propose_trade(
+            3,
+            [{"type": "GOLD", "amount": 400, "duration": 0}],
+            [
+                {
+                    "type": "RESOURCE",
+                    "name": "RESOURCE_COAL",
+                    "amount": 8,
+                    "duration": 30,
+                }
+            ],
+        )
+    )
+    assert res.startswith("Note: RESOURCE_COAL: asked for 8, only 5 available")
+    assert "ACCEPTED" in res
+    # coal item (type 2) from them (3) with amount 5, not the old hardcoded 1
+    assert conn.enacted() == ["1,0,400,0,-1,-1;2,3,5,30,7,-1"]
+
+
+def test_resource_quantity_syntax_parses():
+    from civ_mcp.server import _parse_resource_amounts
+
+    assert _parse_resource_amounts("RESOURCE_COAL:5, silk") == [
+        ("RESOURCE_COAL", 5),
+        ("RESOURCE_SILK", 1),
+    ]
+    with pytest.raises(ValueError):
+        _parse_resource_amounts("RESOURCE_COAL:lots")
+    with pytest.raises(ValueError):
+        _parse_resource_amounts("RESOURCE_COAL:0")

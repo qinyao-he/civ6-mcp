@@ -169,6 +169,7 @@ Some paths close. It's worth checking periodically via `get_victory_progress`:
 | `teleport` | Move idle trader | Traders only; target_x/y of city |
 | `activate` | Use Great Person | Must be on completed matching district |
 | `spread_religion` | Spread religion | Missionaries/Apostles |
+| `ability` | Special unit power | `ability=` e.g. `COMPLETE_DISTRICT` (Hercules), `LAUNCH_INQUISITION`, `REMOVE_HERESY`; omit to list the unit's abilities |
 
 Common improvements: `IMPROVEMENT_FARM`, `IMPROVEMENT_MINE`, `IMPROVEMENT_QUARRY`, `IMPROVEMENT_PLANTATION`, `IMPROVEMENT_PASTURE`, `IMPROVEMENT_CAMP`, `IMPROVEMENT_FISHING_BOATS`, `IMPROVEMENT_LUMBER_MILL`
 
@@ -209,7 +210,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 - `send_diplomatic_action(action="DECLARE_FRIENDSHIP")` — requires Friendly status
 - `send_diplomatic_action(action="RESIDENT_EMBASSY")` — requires Writing tech
 - `form_alliance(player_id, type)` — types: MILITARY/RESEARCH/CULTURAL/ECONOMIC/RELIGIOUS; requires friendship 30t + Diplomatic Service civic
-- `propose_trade(player_id, ...)` — trade gold/GPT/resources/favor/open borders/cities. Use `mode="test"` first to see the AI's counter-offer without committing, then `mode="send"` to finalize. Cities use `city_id` from `get_trade_options`.
+- `propose_trade(player_id, ...)` — trade gold/GPT/resources/favor/open borders/cities. Resource quantities use `RESOURCE_COAL:5` (strategics; clipped to what the giver can spare). Use `mode="test"` first to see the AI's counter-offer without committing, then `mode="send"` to finalize. Cities use `city_id` from `get_trade_options`.
 - `propose_peace(player_id)` — white peace; 10t war cooldown required
 - `get_trade_options(other_player_id)` — see what a civ has available to trade (gold, resources, favor, cities, agreements)
 - `get_pending_trades` — check incoming trade offers; `respond_to_trade(player_id, accept)` to accept/reject

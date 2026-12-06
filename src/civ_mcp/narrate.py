@@ -5,6 +5,8 @@ All functions are pure: data in, string out. No side effects, no I/O.
 
 from __future__ import annotations
 
+import math
+
 from civ_mcp import lua as lq
 
 
@@ -133,7 +135,7 @@ def narrate_spies(spies: list[lq.SpyInfo]) -> str:
     lines.append("Actions:")
     lines.append(
         "  Travel: spy_action(unit_id, action='travel', target_x, target_y)"
-        " — send spy to own city or city-state"
+        " — send spy to any city (own, city-state, or a met civ)"
     )
     lines.append(
         "  Mission: spy_action(unit_id, action=MISSION_TYPE, target_x, target_y)"
@@ -424,6 +426,8 @@ def narrate_pathing_estimate(est: lq.PathingEstimate) -> str:
     if est.turns == -2:
         return "Unit has no moves remaining this turn."
     if est.turns < 0:
+        if est.reason:
+            return f"Unreachable — {est.reason}."
         return (
             "Unreachable — no path found. Destination may be in fog, "
             "behind foreign borders, or blocked by impassable terrain."
@@ -1720,17 +1724,28 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
 
     # --- Science Victory ---
     if all_enabled or "VICTORY_TECHNOLOGY" in ev:
-        lines.append("SCIENCE VICTORY (launch 4 space projects = 50 VP)")
+        expedition = any(
+            sp.project_type == "PROJECT_LAUNCH_EXOPLANET_EXPEDITION"
+            for sp in vp.space_projects
+        )
+        unit = "light-years" if expedition else "VP"
+        if expedition:
+            lines.append(
+                "SCIENCE VICTORY (satellite, moon, Mars Base, then the Exoplanet"
+                " Expedition must fly the full distance)"
+            )
+        else:
+            lines.append("SCIENCE VICTORY (complete the space projects)")
         sci_sorted = sorted(
             vp.players, key=lambda p: (p.science_vp, p.techs_researched), reverse=True
         )
         for p in sci_sorted:
             marker = " <--" if us and p.player_id == us.player_id else ""
             sp_info = ""
-            if p.spaceports > 0 or p.space_progress:
-                sp_info = f" | {p.spaceports} spaceport(s) [{p.space_progress}]"
+            if p.spaceports > 0:
+                sp_info = f" | {p.spaceports} spaceport(s)"
             lines.append(
-                f"  {p.name}: {p.science_vp}/{p.science_vp_needed} VP | {p.techs_researched} techs{sp_info}{marker}"
+                f"  {p.name}: {p.science_vp}/{p.science_vp_needed} {unit} | {p.techs_researched} techs{sp_info}{marker}"
             )
 
         if vp.space_projects:
@@ -1750,7 +1765,7 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
                 if sp.status == "building":
                     detail += f" -- {sp.progress_pct}% ({sp.turns_remaining} turns) in {sp.city_name}"
                 if sp.status == "unlocked":
-                    detail += " -- tech done, but need to complete prior projects first or build a Spaceport"
+                    detail += " -- tech done; needs the previous project or a Spaceport"
                 if sp.status == "locked":
                     tech_status = "HAVE" if sp.has_tech else "NEED"
                     tech_name = (
@@ -1760,6 +1775,21 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
                 if sp.cost > 0 and sp.status != "completed":
                     detail += f" [cost: {sp.cost}]"
                 lines.append(detail)
+            flying = any(
+                sp.project_type == "PROJECT_LAUNCH_EXOPLANET_EXPEDITION"
+                and sp.status == "completed"
+                for sp in vp.space_projects
+            )
+            if flying or vp.space_light_years > 0:
+                ly, need = vp.space_light_years, vp.space_light_years_needed
+                speed = vp.space_light_years_per_turn
+                eta = ""
+                if speed > 0 and need > ly:
+                    eta = f", ~{math.ceil((need - ly) / speed)} turns to arrival"
+                lines.append(
+                    f"    EXPEDITION IN FLIGHT: {ly}/{need} light-years"
+                    f" (+{speed:g}/turn{eta})"
+                )
 
     # --- Domination Victory ---
     if all_enabled or "VICTORY_CONQUEST" in ev:
@@ -1877,12 +1907,21 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
             best_label = (
                 f"best known: {sci_leader.name} ({sci_leader.techs_researched})"
             )
+            done = sum(1 for sp in vp.space_projects if sp.status == "completed")
             if us.science_vp > 0:
                 assessments.append(
                     (
                         "Science",
+                        90,
+                        f"Expedition in flight ({us.science_vp}/{us.science_vp_needed})",
+                    )
+                )
+            elif done:
+                assessments.append(
+                    (
+                        "Science",
                         80,
-                        f"Space race started ({us.science_vp}/{us.science_vp_needed} VP)",
+                        f"Space race: {done}/{len(vp.space_projects)} projects done",
                     )
                 )
             elif sci_gap <= 5:

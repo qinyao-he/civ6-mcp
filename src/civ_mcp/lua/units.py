@@ -197,17 +197,22 @@ if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true
 end
 -- Pre-check: stacking conflict at target tile. One unit per formation class
 -- (land combat / civilian / support / naval) may share a tile; Stackable
--- units (aircraft) are exempt.
+-- units (aircraft) and Great People (several shared a tile in live play) are exempt.
+local function isGreatPerson(t)
+    local gp = false
+    pcall(function() for r in GameInfo.GreatPersonClasses() do if r.UnitType == t then gp = true end end end)
+    return gp
+end
 local unitInfo = GameInfo.Units[unit:GetType()]
 local myClass = unitInfo and unitInfo.FormationClass or ""
-local myStackable = unitInfo and unitInfo.Stackable or false
+local myStackable = (unitInfo and unitInfo.Stackable) or (unitInfo and isGreatPerson(unitInfo.UnitType))
 local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
 if tgtUnits and not myStackable then
     for other in tgtUnits:Units() do
         if other:GetOwner() == me then
             local otherInfo = GameInfo.Units[other:GetType()]
             local otherClass = otherInfo and otherInfo.FormationClass or ""
-            if otherClass == myClass and not (otherInfo and otherInfo.Stackable) then
+            if otherClass == myClass and not (otherInfo and (otherInfo.Stackable or isGreatPerson(otherInfo.UnitType))) then
                 local otherName = otherInfo and otherInfo.UnitType or "unit"
                 {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
             end
@@ -263,6 +268,16 @@ def build_unit_position_query(
 pcall(function()
     local plot = Map.GetPlot({move_target_x}, {move_target_y})
     if not plot then print("DIAG|UNKNOWN|tile does not exist"); return end
+    local naval = false
+    pcall(function() naval = GameInfo.Units[u:GetType()].Domain == "DOMAIN_SEA" end)
+    if naval then
+        if not plot:IsWater() and not plot:IsCity() then
+            print("DIAG|NAVAL_LAND|land tile - this naval unit moves only on water or into coastal cities")
+        else
+            print("DIAG|NO_SEA_ROUTE|no water route to this tile (land, ice, or foreign borders without Open Borders in the way)")
+        end
+        return
+    end
     if plot:IsWater() then
         local hasShip = false
         pcall(function()
@@ -290,8 +305,12 @@ pcall(function()
                 end)
                 local isMajor = true
                 pcall(function() isMajor = Players[owner]:IsMajor() end)
+                local isSuz = false
+                pcall(function() isSuz = Players[owner]:GetInfluence():GetSuzerain() == me end)
                 if isMajor then
                     print("DIAG|BORDER|foreign territory (" .. civName .. ") - need Open Borders via propose_trade")
+                elseif isSuz then
+                    print("DIAG|UNKNOWN|city-state territory (" .. civName .. ") but we are suzerain, so borders are open - path may be blocked by intermediate tiles or a unit on the target")
                 else
                     print("DIAG|BORDER_CS|city-state territory (" .. civName .. ") - need suzerainty or Open Borders")
                 end
@@ -1612,7 +1631,19 @@ end
 local targetPlot = Map.GetPlot({target_x}, {target_y})
 if not targetPlot then {_bail(f"ERR:INVALID_TARGET|Target ({target_x},{target_y}) is out of bounds")} end
 local path = UnitManager.GetMoveToPath(unit, targetPlot:GetIndex())
+-- Naval units (incl. Great Admirals) never path onto land; say so instead of
+-- the generic fog/borders guess.
+local function explainUnreachable()
+    local uInfo = GameInfo.Units[unit:GetType()]
+    if not (uInfo and uInfo.Domain == "DOMAIN_SEA") then return end
+    if not targetPlot:IsWater() and not targetPlot:IsCity() then
+        print("REASON|" .. uInfo.UnitType .. " is a naval unit and moves only on water or into coastal cities; ({target_x},{target_y}) is land")
+    else
+        print("REASON|" .. uInfo.UnitType .. " is a naval unit; no water route (land, ice, or closed foreign borders in the way)")
+    end
+end
 if not path or #path == 0 then
+    explainUnreachable()
     print("PATH|-1|0|0")
     print("WAYPOINTS|")
     print("{SENTINEL}")
@@ -1621,6 +1652,7 @@ end
 -- Validate path reaches destination (GetMoveToPath returns garbage for unreachable targets)
 local lastPlot = Map.GetPlotByIndex(path[#path])
 if lastPlot:GetX() ~= {target_x} or lastPlot:GetY() ~= {target_y} then
+    explainUnreachable()
     print("PATH|-1|" .. #path .. "|0")
     print("WAYPOINTS|")
     print("{SENTINEL}")
@@ -1668,6 +1700,8 @@ def parse_pathing_estimate(lines: list[str]) -> PathingEstimate:
                 est.reachable_this_turn = int(parts[3])
         elif line.startswith("WAYPOINTS|"):
             est.waypoints = line.split("|", 1)[1].split(";")
+        elif line.startswith("REASON|"):
+            est.reason = line.split("|", 1)[1]
     return est
 
 
@@ -2043,3 +2077,213 @@ def parse_builder_tasks(
             continue
 
     return tasks, builders
+
+
+# Commands/operations that already have their own unit_action (or tool); left
+# out of the ability listing to keep it short.
+_ABILITY_LIST_SKIP = (
+    "UNITOPERATION_MOVE_TO",
+    "UNITOPERATION_SKIP_TURN",
+    "UNITOPERATION_SLEEP",
+    "UNITOPERATION_ALERT",
+    "UNITOPERATION_FORTIFY",
+    "UNITOPERATION_HEAL",
+    "UNITOPERATION_REST_REPAIR",
+    "UNITOPERATION_WAIT_FOR",
+    "UNITOPERATION_AUTOMATE_EXPLORE",
+    "UNITOPERATION_BUILD_IMPROVEMENT",
+    "UNITOPERATION_BUILD_ROUTE",
+    "UNITOPERATION_REMOVE_FEATURE",
+    "UNITOPERATION_REMOVE_IMPROVEMENT",
+    "UNITOPERATION_REPAIR",
+    "UNITOPERATION_FOUND_CITY",
+    "UNITOPERATION_RANGE_ATTACK",
+    "UNITOPERATION_SPREAD_RELIGION",
+    "UNITOPERATION_MAKE_TRADE_ROUTE",
+    "UNITCOMMAND_CANCEL",
+    "UNITCOMMAND_DELETE",
+    "UNITCOMMAND_WAKE",
+    "UNITCOMMAND_NAME_UNIT",
+    "UNITCOMMAND_EXECUTE_SCRIPT",
+    "UNITCOMMAND_PROMOTE",
+    "UNITCOMMAND_UPGRADE",
+    "UNITCOMMAND_ACTIVATE_GREAT_PERSON",
+)
+
+# Lua helpers shared by the ability builders: engine failure reasons and the
+# target plots a command/operation reports (same result tables UnitPanel reads).
+_LUA_ABILITY_HELPERS = """
+local function __abilityWhy(res, enum)
+    local why = {}
+    pcall(function()
+        if type(res) == "table" and enum and enum.FAILURE_REASONS and res[enum.FAILURE_REASONS] then
+            for _, r in ipairs(res[enum.FAILURE_REASONS]) do why[#why+1] = Locale.Lookup(r) end
+        end
+    end)
+    return table.concat(why, "; ")
+end
+local function __abilityPlots(res, enum)
+    local out = {}
+    pcall(function()
+        if type(res) == "table" and enum and enum.PLOTS and res[enum.PLOTS] then
+            for _, pi in ipairs(res[enum.PLOTS]) do
+                local pl = Map.GetPlotByIndex(pi)
+                if pl then out[#out+1] = "(" .. pl:GetX() .. "," .. pl:GetY() .. ")" end
+                if #out >= 12 then break end
+            end
+        end
+    end)
+    return table.concat(out, " ")
+end
+"""
+
+
+def build_list_unit_abilities(unit_index: int) -> str:
+    """InGame: special commands/operations this unit has (hero powers, Launch
+    Inquisition, Remove Heresy, ...). ABILITY|kind|type|name|ready|reason."""
+    skip = ", ".join(f'["{s}"]=true' for s in _ABILITY_LIST_SKIP)
+    return f"""
+{_lua_get_unit(unit_index)}
+{_LUA_ABILITY_HELPERS}
+local skip = {{{skip}}}
+local n = 0
+for row in GameInfo.UnitCommands() do
+    if row.VisibleInUI and not skip[row.CommandType] then
+        local ok, loose = pcall(function() return UnitManager.CanStartCommand(unit, row.Hash, true) end)
+        if ok and loose then
+            local ok2, now, res = pcall(function() return UnitManager.CanStartCommand(unit, row.Hash, false, true) end)
+            local ready = ok2 and now
+            local why = ready and "" or __abilityWhy(res, UnitCommandResults)
+            print("ABILITY|command|" .. row.CommandType .. "|" .. Locale.Lookup(row.Description or row.CommandType):gsub("|", "/") .. "|" .. (ready and "ready" or "not now") .. "|" .. why:gsub("|", "/"))
+            n = n + 1
+        end
+    end
+end
+local resFlag = (OperationResultsTypes and OperationResultsTypes.NO_TARGETS) or true
+for row in GameInfo.UnitOperations() do
+    if row.VisibleInUI and not skip[row.OperationType] then
+        local ok, loose = pcall(function() return UnitManager.CanStartOperation(unit, row.Hash, nil, true) end)
+        if ok and loose then
+            local ok2, now, res = pcall(function() return UnitManager.CanStartOperation(unit, row.Hash, nil, false, resFlag) end)
+            local ready = ok2 and now
+            local why = ready and "" or __abilityWhy(res, UnitOperationResults)
+            print("ABILITY|operation|" .. row.OperationType .. "|" .. Locale.Lookup(row.Description or row.OperationType):gsub("|", "/") .. "|" .. (ready and "ready" or "not now") .. "|" .. why:gsub("|", "/"))
+            n = n + 1
+        end
+    end
+end
+print("ABILITY_COUNT|" .. n .. "|" .. GameInfo.Units[unit:GetType()].UnitType .. "|" .. unit:GetX() .. "," .. unit:GetY() .. "|" .. unit:GetMovesRemaining())
+print("{SENTINEL}")
+"""
+
+
+def build_unit_ability(
+    unit_index: int,
+    ability: str,
+    target_x: int | None = None,
+    target_y: int | None = None,
+) -> str:
+    """InGame: run a special unit command/operation by name.
+
+    *ability* is a UnitCommands/UnitOperations type with or without the
+    UNITCOMMAND_/UNITOPERATION_ prefix (COMPLETE_DISTRICT = Hercules' labor,
+    LAUNCH_INQUISITION, REMOVE_HERESY, ...).  Checks the way UnitPanel /
+    WorldInput do (real check with results; PARAM_X/PARAM_Y for targeted
+    ones) and reports the engine's failure reasons and valid targets.
+    """
+    name = "".join(ch for ch in ability.upper() if ch.isalnum() or ch == "_")
+    has_target = target_x is not None and target_y is not None
+    tx = target_x if has_target else -1
+    ty = target_y if has_target else -1
+    return f"""
+{_lua_get_unit(unit_index)}
+{_LUA_ABILITY_HELPERS}
+local name = "{name}"
+local cmd = GameInfo.UnitCommands["UNITCOMMAND_" .. name] or GameInfo.UnitCommands[name]
+local op = nil
+if not cmd then op = GameInfo.UnitOperations["UNITOPERATION_" .. name] or GameInfo.UnitOperations[name] end
+if not cmd and not op then
+    {_bail(f"ERR:UNKNOWN_ABILITY|{name} is not a unit command or operation. Call unit_action(action='ability') without ability to list this unit's abilities")}
+end
+local hasTarget = {"true" if has_target else "false"}
+local tx, ty = {tx}, {ty}
+local label = cmd and cmd.CommandType or op.OperationType
+local ok, can, res, targets
+if cmd then
+    local params = {{}}
+    if hasTarget then
+        params[UnitCommandTypes.PARAM_X] = tx
+        params[UnitCommandTypes.PARAM_Y] = ty
+        ok, can, res = pcall(function() return UnitManager.CanStartCommand(unit, cmd.Hash, params, true) end)
+    else
+        ok, can, res = pcall(function() return UnitManager.CanStartCommand(unit, cmd.Hash, false, true) end)
+    end
+    if not (ok and can) then
+        pcall(function() targets = __abilityPlots(UnitManager.GetCommandTargets(unit, cmd.Hash), UnitCommandResults) end)
+    end
+    if ok and can then
+        if hasTarget then UnitManager.RequestCommand(unit, cmd.Hash, params) else UnitManager.RequestCommand(unit, cmd.Hash) end
+    end
+else
+    local params = {{}}
+    if hasTarget then
+        params[UnitOperationTypes.PARAM_X] = tx
+        params[UnitOperationTypes.PARAM_Y] = ty
+        ok, can, res = pcall(function() return UnitManager.CanStartOperation(unit, op.Hash, nil, params, true) end)
+    else
+        local resFlag = (OperationResultsTypes and OperationResultsTypes.NO_TARGETS) or true
+        ok, can, res = pcall(function() return UnitManager.CanStartOperation(unit, op.Hash, nil, false, resFlag) end)
+    end
+    if not (ok and can) then
+        pcall(function() targets = __abilityPlots(UnitManager.GetOperationTargets(unit, op.Hash), UnitOperationResults) end)
+    end
+    if ok and can then
+        if hasTarget then UnitManager.RequestOperation(unit, op.Hash, params) else UnitManager.RequestOperation(unit, op.Hash) end
+    end
+end
+if not (ok and can) then
+    local why = ok and __abilityWhy(res, cmd and UnitCommandResults or UnitOperationResults) or ""
+    if why == "" then why = "the game refused (no reason given)" end
+    if unit:GetMovesRemaining() <= 0 then why = why .. "; unit has no moves left this turn" end
+    if targets and targets ~= "" then why = why .. "; valid targets: " .. targets
+    elseif not hasTarget then why = why .. "; if this ability needs a target, pass target_x/target_y" end
+    {_bail_lua('"ERR:CANNOT_USE|" .. label .. " at (" .. unit:GetX() .. "," .. unit:GetY() .. "): " .. why')}
+end
+local where = hasTarget and (" on (" .. tx .. "," .. ty .. ")") or (" at (" .. unit:GetX() .. "," .. unit:GetY() .. ")")
+local note = ""
+if label == "UNITCOMMAND_COMPLETE_DISTRICT" then
+    note = " — finishes the district this city is building; it lands asynchronously, so do not change that city's production this turn and verify next turn"
+end
+print("OK:ABILITY_REQUESTED|" .. label .. where .. note)
+print("{SENTINEL}")
+"""
+
+
+def parse_unit_abilities(lines: list[str]) -> str:
+    """Format build_list_unit_abilities output."""
+    rows = []
+    header = ""
+    for line in lines:
+        if line.startswith("ABILITY|"):
+            p = line.split("|")
+            if len(p) >= 5:
+                kind, typ, name, ready = p[1], p[2], p[3], p[4]
+                why = p[5] if len(p) > 5 else ""
+                short = typ.replace("UNITCOMMAND_", "").replace("UNITOPERATION_", "")
+                row = f"  {short} ({kind}) — {name} [{ready}]"
+                if why:
+                    row += f": {why}"
+                rows.append(row)
+        elif line.startswith("ABILITY_COUNT|"):
+            p = line.split("|")
+            if len(p) >= 5:
+                header = f"{p[2]} at {p[3]}, moves {p[4]}"
+        elif line.startswith("ERR:"):
+            return f"Error: {line[4:]}"
+    if not rows:
+        return f"{header}: no special abilities available (basic actions only)."
+    return (
+        f"{header} — special abilities "
+        "(use unit_action(action='ability', ability=NAME[, target_x, target_y])):\n"
+        + "\n".join(rows)
+    )

@@ -41,7 +41,8 @@ DealAgreementTypes = { OPEN_BORDERS = 10, JOINT_WAR = 11, ALLIANCE = 12, MAKE_PE
 DealProposalAction = { PENDING = 0, PROPOSED = 1, ACCEPTED = 2, REJECTED = 3, ADJUSTED = 4, EQUALIZE = 5,
   EQUALIZE_FAILED = 6, INSPECT = 7, CLOSED = 8 }
 DealDirection = { OUTGOING = 0, INCOMING = 1 }
-GameInfo = { Resources = { RESOURCE_SILK = { Index = 5, Name = "Silk" }, [5] = { Index = 5, Name = "Silk" } },
+GameInfo = { Resources = { RESOURCE_SILK = { Index = 5, Name = "Silk" }, [5] = { Index = 5, Name = "Silk" },
+    RESOURCE_COAL = { Index = 7, Name = "Coal" }, [7] = { Index = 7, Name = "Coal" } },
   Civics = {}, DiplomaticActions = {} }
 
 local function newItem(t, from)
@@ -56,6 +57,8 @@ local function newItem(t, from)
   function it:GetDuration() return self.dur end
   function it:GetValueType() return self.vt end
   function it:GetSubType() return self.st end
+  -- what the giver can spare (DiplomacyDealView clips SetAmount to this)
+  function it:GetMaxAmount() return (MOCK.max_amount or {})[self.vt] or 99 end
   function it:GetValueTypeID() return tostring(self.vt) end
   function it:GetSubTypeID() return tostring(self.st) end
   function it:GetSubTypeNameID() return "AGREEMENT_" .. tostring(self.st) end

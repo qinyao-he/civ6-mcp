@@ -684,8 +684,9 @@ async def spy_action(
         target_y: Y coordinate of the target city tile
 
     Travel notes:
-        - Valid targets: your own cities and city-states only.
-        - Allied civ cities are NOT valid travel targets.
+        - Target any city tile: your own cities, city-states, or cities of civs
+          you have met (offensive missions need the spy there first).
+        - A refusal lists the game's reasons (e.g. the spy has no moves left).
         - Travel is queued end-of-turn; spy position updates after turn ends.
 
     Mission notes:
@@ -1323,6 +1324,28 @@ async def respond_to_trade(ctx: Context, other_player_id: int, accept: bool) -> 
     )
 
 
+def _parse_resource_amounts(spec: str) -> list[tuple[str, int]]:
+    """ "RESOURCE_COAL:5, RESOURCE_SILK" -> [("RESOURCE_COAL", 5), ("RESOURCE_SILK", 1)]."""
+    out: list[tuple[str, int]] = []
+    for part in (p.strip() for p in spec.split(",") if p.strip()):
+        name, _, qty = part.partition(":")
+        name = name.strip().upper()
+        if not name.startswith("RESOURCE_"):
+            name = "RESOURCE_" + name
+        amount = 1
+        if qty.strip():
+            try:
+                amount = int(qty)
+            except ValueError:
+                raise ValueError(
+                    f"bad resource quantity in {part!r} (use RESOURCE_X:N)"
+                )
+            if amount < 1:
+                raise ValueError(f"resource quantity must be >= 1 in {part!r}")
+        out.append((name, amount))
+    return out
+
+
 @mcp.tool()
 async def propose_trade(
     ctx: Context,
@@ -1346,12 +1369,15 @@ async def propose_trade(
         other_player_id: The player ID (from get_diplomacy output)
         offer_gold: Lump sum gold to give them
         offer_gold_per_turn: Gold per turn to give them (30-turn duration)
-        offer_resources: Comma-separated resource types to offer, e.g. "RESOURCE_SILK,RESOURCE_TEA"
+        offer_resources: Comma-separated resource types to offer, e.g. "RESOURCE_SILK,RESOURCE_TEA".
+              Append ":N" for a quantity, e.g. "RESOURCE_COAL:5" (strategics; default 1,
+              clipped to what the giver can spare — a Note says so)
         offer_favor: Diplomatic favor to offer
         offer_open_borders: True to offer our open borders
         request_gold: Lump sum gold to request from them
         request_gold_per_turn: Gold per turn to request (30-turn duration)
-        request_resources: Comma-separated resource types to request
+        request_resources: Comma-separated resource types to request, same ":N" syntax,
+              e.g. "RESOURCE_ALUMINUM:10"
         request_favor: Diplomatic favor to request from them
         request_open_borders: True to request their open borders
         joint_war_target: Player ID of a third civ to declare joint war against
@@ -1359,6 +1385,7 @@ async def propose_trade(
               is reported, never committed); "test" previews the AI's counter-offer
 
     Examples: Gift 100 gold: offer_gold=100. Trade silk for 3 gpt: offer_resources="RESOURCE_SILK", request_gold_per_turn=3.
+    Buy 8 coal for a lump sum: request_resources="RESOURCE_COAL:8", offer_gold=120.
     Mutual open borders: offer_open_borders=True, request_open_borders=True.
     Test a deal first: mode="test" to see what the AI thinks is fair, then mode="send" to commit.
     """
@@ -1372,9 +1399,14 @@ async def propose_trade(
         offer_items.append(
             {"type": "GOLD", "amount": offer_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in offer_resources.split(",") if r.strip()):
+    try:
+        offer_res = _parse_resource_amounts(offer_resources)
+        request_res = _parse_resource_amounts(request_resources)
+    except ValueError as e:
+        return f"Error: {e}"
+    for res, amount in offer_res:
         offer_items.append(
-            {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
+            {"type": "RESOURCE", "name": res, "amount": amount, "duration": 30}
         )
     if offer_favor > 0:
         offer_items.append({"type": "FAVOR", "amount": offer_favor})
@@ -1386,9 +1418,9 @@ async def propose_trade(
         request_items.append(
             {"type": "GOLD", "amount": request_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in request_resources.split(",") if r.strip()):
+    for res, amount in request_res:
         request_items.append(
-            {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
+            {"type": "RESOURCE", "name": res, "amount": amount, "duration": 30}
         )
     if request_favor > 0:
         request_items.append({"type": "FAVOR", "amount": request_favor})
@@ -1446,7 +1478,7 @@ async def propose_peace(ctx: Context, other_player_id: int) -> str:
 
 
 @mcp.tool()
-async def set_policies(ctx: Context, assignments: str) -> str:
+async def set_policies(ctx: Context, assignments: str, pay_gold: bool = False) -> str:
     """Set policy cards in government slots.
 
     Args:
@@ -1455,6 +1487,9 @@ async def set_policies(ctx: Context, assignments: str) -> str:
             Slots not listed keep their current policy. Use NONE to
             explicitly clear a slot (e.g. "2=NONE"). Use get_policies to
             see available policies and slot indices.
+        pay_gold: Changes are free on the turn a civic completes or while a
+            slot is empty. Any other time the game charges gold; the call then
+            fails with the price unless pay_gold=True.
 
     Wildcard slots can accept any policy type. Military slots accept
     military policies, economic slots accept economic policies, etc.
@@ -1471,9 +1506,14 @@ async def set_policies(ctx: Context, assignments: str) -> str:
             parsed[int(idx_str.strip())] = policy.strip()
         if not parsed:
             return "Error: no valid assignments. Format: '0=POLICY_AGOGE,1=POLICY_URBAN_PLANNING'"
-        return await gs.set_policies(parsed)
+        return await gs.set_policies(parsed, pay_gold)
 
-    return await _logged(ctx, "set_policies", {"assignments": assignments}, _run)
+    return await _logged(
+        ctx,
+        "set_policies",
+        {"assignments": assignments, "pay_gold": pay_gold},
+        _run,
+    )
 
 
 @mcp.tool()
@@ -1608,18 +1648,23 @@ async def unit_action(
     target_x: Optional[int] = None,
     target_y: Optional[int] = None,
     improvement: Optional[str] = None,
+    ability: Optional[str] = None,
 ) -> str:
     """Issue a command to a unit.
 
     Args:
         unit_id: The unit's composite ID (from get_units output)
-        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion
+        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion, ability
         target_x: Target X coordinate (required for move/attack/trade_route/teleport)
         target_y: Target Y coordinate (required for move/attack/trade_route/teleport)
         improvement: Improvement type for builders (required for improve), e.g.
             IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,
             IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,
             IMPROVEMENT_FISHING_BOATS, IMPROVEMENT_LUMBER_MILL
+        ability: For action="ability": a unit command/operation name, e.g.
+            COMPLETE_DISTRICT (Hercules' labor: finishes the district the city is
+            building), LAUNCH_INQUISITION, REMOVE_HERESY, KILL_WEAKER_UNIT.
+            Omit it to list the special abilities this unit has right now.
 
     For move/attack: provide target_x and target_y.
     For trade_route: provide target_x and target_y of destination city.
@@ -1630,6 +1675,9 @@ async def unit_action(
     For activate: activates a Great Person on their matching district.
     For sacrifice_charges: Royal Society builder sacrifice — spends ALL builder charges to boost a district project (2% of cost per charge). Builder must be on the district tile.
     For spread_religion: spreads religion at current tile. Missionaries/Apostles only.
+    For ability: hero powers and other special unit actions; target_x/target_y for
+        targeted ones (the error lists valid targets). Condemning an enemy
+        missionary/apostle (at war) is a normal melee attack on its tile.
     For build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.
     For fortify/skip/found_city/automate/heal/alert/sleep/delete: no target needed.
     heal = fortify until healed (auto-wake at full HP).
@@ -1645,6 +1693,8 @@ async def unit_action(
         params["target_y"] = target_y
     if improvement:
         params["improvement"] = improvement
+    if ability:
+        params["ability"] = ability
 
     async def _run():
         match action.lower():
@@ -1694,12 +1744,14 @@ async def unit_action(
                 return await gs.sacrifice_builder_charges(unit_index)
             case "spread_religion":
                 return await gs.spread_religion(unit_index)
+            case "ability":
+                return await gs.unit_ability(unit_index, ability, target_x, target_y)
             case "teleport":
                 if target_x is None or target_y is None:
                     return "Error: teleport requires target_x and target_y of the destination city"
                 return await gs.teleport_to_city(unit_index, target_x, target_y)
             case _:
-                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion"
+                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion, ability"
 
     result = await _logged(ctx, "unit_action", params, _run)
     if (

@@ -123,32 +123,26 @@ for i = 0, 62 do
             print("PLAYER|" .. i .. "|" .. name .. "|" .. p:GetScore() .. "|" .. sciVP .. "|" .. sciNeeded .. "|" .. diploVP .. "|" .. tourism .. "|" .. milStr .. "|" .. techs .. "|" .. civics .. "|" .. relCities .. "|" .. stay .. "|" .. tostring(hasRel) .. "|" .. nCities .. "|" .. string.format("%.1f", pSci) .. "|" .. string.format("%.1f", pCulYield) .. "|" .. string.format("%.1f", pGold2))
             print("SPACE|" .. name .. "|" .. spaceports .. "|" .. sciVP .. "/" .. sciNeeded)
             if i == me then
-                -- Space project chain detail (our player only)
+                -- Space project chain detail (our player only). Same chains as
+                -- WorldRankings (Gathering Storm: satellite, moon, Mars Base,
+                -- Exoplanet Expedition); prereq tech read from the project row.
                 local spaceChain = {{}}
-                if GameInfo.Projects["PROJECT_LAUNCH_MARS_HABITAT"] then
-                    spaceChain = {{
-                        {{"PROJECT_LAUNCH_EARTH_SATELLITE", "TECH_ROCKETRY"}},
-                        {{"PROJECT_LAUNCH_MOON_LANDING", "TECH_SATELLITES"}},
-                        {{"PROJECT_LAUNCH_MARS_HABITAT", "TECH_NUCLEAR_FUSION"}},
-                        {{"PROJECT_LAUNCH_MARS_HYDROPONICS", "TECH_NUCLEAR_FUSION"}},
-                        {{"PROJECT_LAUNCH_MARS_REACTOR", "TECH_NUCLEAR_FUSION"}},
-                    }}
+                if GameInfo.Projects["PROJECT_LAUNCH_MARS_BASE"] then
+                    spaceChain = {{"PROJECT_LAUNCH_EARTH_SATELLITE", "PROJECT_LAUNCH_MOON_LANDING",
+                        "PROJECT_LAUNCH_MARS_BASE", "PROJECT_LAUNCH_EXOPLANET_EXPEDITION"}}
                 else
-                    spaceChain = {{
-                        {{"PROJECT_LAUNCH_EARTH_SATELLITE", "TECH_ROCKETRY"}},
-                        {{"PROJECT_LAUNCH_MOON_LANDING", "TECH_SATELLITES"}},
-                        {{"PROJECT_LAUNCH_MARS_COLONY", "TECH_NUCLEAR_FUSION"}},
-                    }}
-                end
-                if GameInfo.Projects["PROJECT_LAUNCH_EXOPLANET_EXPEDITION"] then
-                    table.insert(spaceChain, {{"PROJECT_LAUNCH_EXOPLANET_EXPEDITION", "TECH_OFFWORLD_MISSION"}})
+                    spaceChain = {{"PROJECT_LAUNCH_EARTH_SATELLITE", "PROJECT_LAUNCH_MOON_LANDING",
+                        "PROJECT_LAUNCH_MARS_HABITATION", "PROJECT_LAUNCH_MARS_HYDROPONICS",
+                        "PROJECT_LAUNCH_MARS_REACTOR"}}
                 end
                 local pTechs = p:GetTechs()
                 local completedCount = 0
-                for _, sp in ipairs(spaceChain) do
-                    local projType, techType = sp[1], sp[2]
+                for _, projType in ipairs(spaceChain) do
                     local projRow = GameInfo.Projects[projType]
                     if projRow then
+                        local techType = projRow.PrereqTech or ""
+                        -- Engine truth (WorldRankings): advanced at least once = done.
+                        local okDone, nDone = pcall(function() return st:GetNumProjectsAdvanced(projRow.Index) end)
                         local projName = Locale.Lookup(projRow.Name)
                         local techRow = GameInfo.Technologies[techType]
                         local hasTech = techRow and pTechs:HasTech(techRow.Index) or false
@@ -172,18 +166,20 @@ for i = 0, 62 do
                             end
                         end
                         if not building then
-                            if completedCount < sciVP then
+                            local done = false
+                            if okDone and nDone then done = nDone > 0
+                            elseif completedCount < sciVP then done = true end  -- API missing: old heuristic
+                            if done then
                                 status = "completed"
                                 completedCount = completedCount + 1
                             elseif hasTech then
-                                -- Check if any city with a spaceport can actually build it
+                                -- Ready only if some city can actually start it now
                                 local canBuild = false
                                 pcall(function()
                                     for _, city in p:GetCities():Members() do
                                         local bq = city:GetBuildQueue()
-                                        local c = bq:GetProductionCost(projRow.Hash)
-                                        if c and c > 0 then
-                                            cost = math.floor(c)
+                                        if bq:CanProduce(projRow.Hash, true) then
+                                            cost = math.floor(bq:GetProductionCost(projRow.Hash))
                                             canBuild = true
                                             break
                                         end
@@ -195,6 +191,11 @@ for i = 0, 62 do
                         print("SPACEPROJ|" .. projType .. "|" .. projName .. "|" .. status .. "|" .. progPct .. "|" .. turnsLeft .. "|" .. cost .. "|" .. techType .. "|" .. tostring(hasTech) .. "|" .. cityBuild)
                     end
                 end
+                -- Exoplanet Expedition in flight: science VP are light-years
+                -- (WorldRankings: GetScienceVictoryPoints / ...PerTurn / ...TotalNeeded).
+                local perTurn = 0
+                pcall(function() perTurn = st:GetScienceVictoryPointsPerTurn() or 0 end)
+                print("SPACEFLIGHT|" .. sciVP .. "|" .. perTurn .. "|" .. sciNeeded)
             end
             if i ~= me then
                 local ourTourists = pCul:GetTouristsFrom(i)
@@ -284,6 +285,7 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
     religions_max = 0
     demographics: dict[str, DemographicEntry] = {}
     space_projects: list[SpaceProject] = []
+    flight: tuple[int, float, int] = (0, 0.0, 0)
     enabled_victories: set[str] = set()
 
     for line in lines:
@@ -362,6 +364,10 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
                         city_name=p[9] if len(p) > 9 else "",
                     )
                 )
+        elif line.startswith("SPACEFLIGHT|"):
+            p = line.split("|")
+            if len(p) >= 4:
+                flight = (_int(p[1]), float(p[2] or 0), _int(p[3]))
         elif line.startswith("DEMO|"):
             p = line.split("|")
             if len(p) >= 6:
@@ -387,5 +393,8 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
         religions_max=religions_max,
         demographics=demographics,
         space_projects=space_projects,
+        space_light_years=flight[0],
+        space_light_years_per_turn=flight[1],
+        space_light_years_needed=flight[2],
         enabled_victories=enabled_victories,
     )

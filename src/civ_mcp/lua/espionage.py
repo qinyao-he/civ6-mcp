@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from civ_mcp.lua._helpers import SENTINEL, _bail, _bail_lua, _int, _lua_get_unit
+from civ_mcp.lua._helpers import SENTINEL, _bail, _int, _lua_get_unit
 from civ_mcp.lua.models import SpyInfo
 
 # Spy operation hashes — GameInfo.UnitOperations() returns 0 rows so we hardcode these.
@@ -21,6 +21,25 @@ _SPY_OP_HASHES: dict[str, int] = {
 }
 
 _RANK_NAMES = {1: "Recruit", 2: "Agent", 3: "Special Agent", 4: "Senior Agent"}
+
+
+def _lua_spy_refusal(prefix: str, where_lua: str, hint: str = "") -> str:
+    """Lua: bail with the engine's FAILURE_REASONS for a refused spy operation.
+
+    Expects ``ok``/``res`` (from a pcall'd CanStartOperation with results) and
+    ``unit`` in scope; ``where_lua`` is a Lua string expression for the target.
+    """
+    tail = f"; {hint}" if hint else ""
+    return (
+        "local why = {} "
+        "if ok and type(res) == 'table' and UnitOperationResults and res[UnitOperationResults.FAILURE_REASONS] then "
+        "  for _, r in ipairs(res[UnitOperationResults.FAILURE_REASONS]) do why[#why+1] = Locale.Lookup(r) end "
+        "end "
+        "if unit:GetMovesRemaining() <= 0 then why[#why+1] = 'spy has no moves left this turn (new or just moved spies act next turn)' end "
+        f"if #why == 0 then why[#why+1] = 'the game refused (no reason given){tail}' end "
+        f"print('{prefix} ' .. {where_lua} .. ': ' .. table.concat(why, '; ')) "
+        f"print('{SENTINEL}') return"
+    )
 
 
 def build_get_spies_query() -> str:
@@ -63,10 +82,10 @@ for i, u in Players[me]:GetUnits():Members() do
                     cityName = Locale.Lookup(pCity:GetName())
                     cityOwner = pCity:GetOwner()
                 end
-                local params = {{[UnitOperationTypes.PARAM_X0]=x, [UnitOperationTypes.PARAM_Y0]=y}}
+                local plot = Map.GetPlot(x, y)
                 local availOps = {{}}
                 for opName, opHash in pairs(SPY_OPS) do
-                    local ok, can = pcall(function() return UnitManager.CanStartOperation(u, opHash, nil, params) end)
+                    local ok, can = pcall(function() return UnitManager.CanStartOperation(u, opHash, plot, false, true) end)
                     if ok and can then
                         table.insert(availOps, opName)
                     end
@@ -142,31 +161,35 @@ def parse_spies_response(lines: list[str]) -> list[SpyInfo]:
 
 
 def build_spy_travel(unit_index: int, target_x: int, target_y: int) -> str:
-    """InGame context: send spy to a target city tile.
+    """InGame context: send spy to the city at (or owning) a target tile.
 
-    Valid targets: own cities and city-states. Allied civ cities return ERR:CANNOT_TRAVEL.
+    Mirrors EspionageChooser.TeleportToSelectedCity: PARAM_X/PARAM_Y of the city
+    center plus that plot.  (PARAM_X0/Y0 are trade-route keys; with them the
+    engine refused every travel.)  Refusals carry the engine's own reasons.
     Travel is queued end-of-turn — spy does not immediately appear at destination.
     """
     travel_hash = _SPY_OP_HASHES["TRAVEL"]
     sentinel = SENTINEL
-    # Build the Lua error message expression without backslash escapes in f-strings
-    err_lua = (
-        '"ERR:CANNOT_TRAVEL|Cannot send spy to (" .. '
-        f"{target_x} .. ',' .. {target_y} .. "
-        '"). Allied civ cities are not valid; only own cities and city-states."'
-    )
     return " ".join(
         [
             _lua_get_unit(unit_index),
             "local entry = GameInfo.Units[unit:GetType()]",
             f'if not entry or entry.UnitType ~= "UNIT_SPY" then {_bail("ERR:NOT_A_SPY")} end',
-            f"local params = {{[UnitOperationTypes.PARAM_X0]={target_x}, [UnitOperationTypes.PARAM_Y0]={target_y}}}",
-            f"local ok, can = pcall(function() return UnitManager.CanStartOperation(unit, {travel_hash}, nil, params) end)",
-            f"if not ok or not can then",
-            f"  {_bail_lua(err_lua)}",
+            f"local tgt = Map.GetPlot({target_x}, {target_y})",
+            f"local city = CityManager.GetCityAt({target_x}, {target_y})",
+            "if not city and tgt then pcall(function() city = Cities.GetPlotPurchaseCity(tgt) end) end",
+            f"if not city then {_bail(f'ERR:NO_CITY|No city at ({target_x},{target_y}) — target a city center tile')} end",
+            "local cx, cy = city:GetX(), city:GetY()",
+            "local params = {[UnitOperationTypes.PARAM_X]=cx, [UnitOperationTypes.PARAM_Y]=cy}",
+            f"local ok, can, res = pcall(function() return UnitManager.CanStartOperation(unit, {travel_hash}, Map.GetPlot(cx, cy), params, true) end)",
+            "if not ok or not can then",
+            _lua_spy_refusal(
+                "ERR:CANNOT_TRAVEL|Cannot send spy to",
+                "Locale.Lookup(city:GetName()) .. ' (' .. cx .. ',' .. cy .. ')'",
+            ),
             "end",
             f"UnitManager.RequestOperation(unit, {travel_hash}, params)",
-            f'print("OK:SPY_TRAVEL|Spy en route to ({target_x},{target_y}). Travel completes at end of turn.")',
+            'print("OK:SPY_TRAVEL|Spy en route to " .. Locale.Lookup(city:GetName()) .. " (" .. cx .. "," .. cy .. "). Travel completes at end of turn.")',
             f'print("{sentinel}")',
         ]
     )
@@ -192,20 +215,23 @@ def build_spy_mission(
                 f'print("{sentinel}")',
             ]
         )
-    err_lua = (
-        f'"ERR:CANNOT_MISSION|{mission_type} not available at (" .. '
-        f"{target_x} .. ',' .. {target_y} .. "
-        '"). Spy must be in the target city first (use spy_action travel)."'
-    )
+    # EspionageChooser checks a mission with (spy, op, cityPlot, false, true) and
+    # sends it with PARAM_X/PARAM_Y of the target (a district plot for COUNTERSPY).
     return " ".join(
         [
             _lua_get_unit(unit_index),
             "local entry = GameInfo.Units[unit:GetType()]",
             f'if not entry or entry.UnitType ~= "UNIT_SPY" then {_bail("ERR:NOT_A_SPY")} end',
-            f"local params = {{[UnitOperationTypes.PARAM_X0]={target_x}, [UnitOperationTypes.PARAM_Y0]={target_y}}}",
-            f"local ok, can = pcall(function() return UnitManager.CanStartOperation(unit, {op_hash}, nil, params) end)",
-            f"if not ok or not can then",
-            f"  {_bail_lua(err_lua)}",
+            f"local params = {{[UnitOperationTypes.PARAM_X]={target_x}, [UnitOperationTypes.PARAM_Y]={target_y}}}",
+            f"local cityPlot = Map.GetPlot({target_x}, {target_y})",
+            f"pcall(function() local c = CityManager.GetCityAt({target_x}, {target_y}) or Cities.GetPlotPurchaseCity(cityPlot); if c then cityPlot = Map.GetPlot(c:GetX(), c:GetY()) end end)",
+            f"local ok, can, res = pcall(function() return UnitManager.CanStartOperation(unit, {op_hash}, cityPlot, false, true) end)",
+            "if not ok or not can then",
+            _lua_spy_refusal(
+                f"ERR:CANNOT_MISSION|{mission_type} not available at",
+                f"'({target_x},{target_y})'",
+                "offensive missions need the spy already in that city (spy_action travel)",
+            ),
             "end",
             f"UnitManager.RequestOperation(unit, {op_hash}, params)",
             f'print("OK:SPY_MISSION|{mission_type} mission launched at ({target_x},{target_y}).")',

@@ -392,6 +392,37 @@ async def _check_empire_warnings(
     except Exception:
         log.debug("Trade capacity check failed", exc_info=True)
 
+    # --- Pillaged districts/buildings/improvements (floods, fires, sabotage) ---
+    try:
+        pill = lq.parse_pillage_scan(
+            await gs.conn.execute_write(lq.build_pillage_scan_query())
+        )
+        for city, dists, bldgs, imps in pill:
+            parts = []
+            if dists or bldgs:
+                parts.append(
+                    ", ".join(
+                        [d.replace("DISTRICT_", "") for d in dists]
+                        + [b.replace("BUILDING_", "") for b in bldgs]
+                    )
+                    + " (repair via set_city_production; flooded districts may need a Flood Barrier first)"
+                )
+            if imps:
+                parts.append(
+                    "tiles "
+                    + ", ".join(i.replace(";", ",") for i in imps)
+                    + " (builder action='repair')"
+                )
+            events.append(
+                lq.TurnEvent(
+                    priority=2 if (dists or bldgs) else 3,
+                    category="city",
+                    message=f"PILLAGED in {city}: " + "; ".join(parts),
+                )
+            )
+    except Exception:
+        log.debug("Pillage scan failed", exc_info=True)
+
     # --- Scoreboard + military disparity (rival snapshot, every 5 turns) ---
     turn = snap.turn if snap else 0
     if turn > 0 and turn % 5 == 0:

@@ -30,6 +30,7 @@ from civ_mcp.lua.cities import (  # noqa: F401
     build_city_attack,
     build_city_production_query,
     build_city_yield_focus_query,
+    build_pillage_scan_query,
     build_produce_item,
     build_purchase_item,
     build_resolve_city_capture,
@@ -37,6 +38,7 @@ from civ_mcp.lua.cities import (  # noqa: F401
     build_verify_production,
     parse_cities_response,
     parse_city_production_response,
+    parse_pillage_scan,
 )
 from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_check_diplomacy_session_state,
@@ -291,6 +293,7 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_heal_unit,
     build_build_route,
     build_improve_tile,
+    build_list_unit_abilities,
     build_pathing_estimate_query,
     build_post_move_visibility_query,
     build_remove_feature,
@@ -303,6 +306,7 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_sleep_unit,
     build_fog_neighbor_query,
     build_threat_scan_query,
+    build_unit_ability,
     build_unit_position_query,
     build_units_query,
     diff_threats,
@@ -313,6 +317,7 @@ from civ_mcp.lua.units import (  # noqa: F401
     parse_pathing_estimate,
     parse_post_move_visibility,
     parse_threat_scan_response,
+    parse_unit_abilities,
     parse_units_response,
 )
 from civ_mcp.lua.victory import (  # noqa: F401

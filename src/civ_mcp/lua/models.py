@@ -545,6 +545,7 @@ class PathingEstimate:
     total_tiles: int
     reachable_this_turn: int
     waypoints: list[str] = field(default_factory=list)  # ["(x,y)", ...]
+    reason: str = ""  # why a path is impossible, when the unit's domain explains it
 
 
 @dataclass
@@ -720,6 +721,10 @@ class VictoryProgress:
     demographics: dict[str, DemographicEntry] = field(default_factory=dict)
     # Space race project detail (our player only)
     space_projects: list[SpaceProject] = field(default_factory=list)
+    # Exoplanet Expedition flight (Gathering Storm): science VP are light-years
+    space_light_years: int = 0
+    space_light_years_per_turn: float = 0.0
+    space_light_years_needed: int = 0
     # Which victory types are enabled (empty = all enabled / unknown)
     enabled_victories: set[str] = field(default_factory=set)
 

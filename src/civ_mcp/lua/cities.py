@@ -441,25 +441,32 @@ def build_produce_item(
     itype = item_type.upper()
     table_name = _ITEM_TABLE_MAP.get(itype, "Units")
     param_key = _ITEM_PARAM_MAP.get(itype, "PARAM_UNIT_TYPE")
-    # Districts require placement coordinates
-    if itype == "DISTRICT" and (target_x is None or target_y is None):
-        return (
-            f'print("ERR:MISSING_COORDS|{item_name} is a district and requires '
-            f"target_x/target_y for placement. Use get_district_advisor(city_id, "
-            f"'{item_name}') to find the best tile.\")\n"
-            f'print("{SENTINEL}")'
-        )
-    # Extra params for district placement
+    has_xy = target_x is not None and target_y is not None
+    # Placement coordinates. Like ProductionPanel.BuildBuilding/ZoneDistrict,
+    # an item already placed on the map (a half-built wonder or district) is
+    # resumed WITHOUT coordinates: re-sending X/Y made the engine reject it
+    # because the tile is taken by that same pending item.
     xy_params = ""
     xy_check_params = ""
-    if target_x is not None and target_y is not None:
-        xy_params = f"tParams[CityOperationTypes.PARAM_X] = {target_x}\ntParams[CityOperationTypes.PARAM_Y] = {target_y}"
-        xy_check_params = f"tCheck[CityOperationTypes.PARAM_X] = {target_x}\ntCheck[CityOperationTypes.PARAM_Y] = {target_y}"
+    if has_xy:
+        xy_params = f"if not placed then tParams[CityOperationTypes.PARAM_X] = {target_x}; tParams[CityOperationTypes.PARAM_Y] = {target_y} end"
+        xy_check_params = f"if not placed then tCheck[CityOperationTypes.PARAM_X] = {target_x}; tCheck[CityOperationTypes.PARAM_Y] = {target_y} end"
+    needs_xy_check = ""
+    if not has_xy and itype == "DISTRICT":
+        needs_xy_check = f"""if not placed then
+    {_bail(f"ERR:MISSING_COORDS|{item_name} is a district and requires target_x/target_y for placement. Use get_district_advisor(city_id, '{item_name}') to find the best tile.")}
+end"""
+    elif not has_xy and itype == "BUILDING":
+        needs_xy_check = f"""if item.IsWonder and not placed then
+    {_bail(f"ERR:MISSING_COORDS|{item_name} is a wonder and requires target_x/target_y for placement. Use get_wonder_advisor(city_id, '{item_name}') to find valid tiles.")}
+end"""
     return f"""
 {_lua_get_city(city_id)}
 local item = GameInfo.{table_name}["{item_name}"]
 if item == nil then {_bail(f"ERR:ITEM_NOT_FOUND|{item_name}")} end
 local bq = pCity:GetBuildQueue()
+local placed = false
+pcall(function() placed = bq:HasBeenPlaced(item.Hash) and true or false end)
 if not bq:CanProduce(item.Hash, true) then
     -- Diagnose why production is blocked
     local reason = ""
@@ -492,13 +499,7 @@ if not bq:CanProduce(item.Hash, true) then
         )
     }
 end
-{
-        ""
-        if itype != "BUILDING" or (target_x is not None and target_y is not None)
-        else f'''if item.IsWonder then
-    {_bail(f"ERR:MISSING_COORDS|{item_name} is a wonder and requires target_x/target_y for placement. Use get_wonder_advisor(city_id, '{item_name}') to find valid tiles.")}
-end'''
-    }
+{needs_xy_check}
 -- Trader cap check: game silently rejects when count >= route capacity
 if "{item_name}" == "UNIT_TRADER" then
     local pTrade = Players[me]:GetTrade()
@@ -543,7 +544,9 @@ tParams[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSI
 CityManager.RequestOperation(pCity, CityOperationTypes.BUILD, tParams)
 if canStart then
     local turnsLeft = bq:GetTurnsLeft(item.Hash)
-    print("OK:PRODUCING|{item_name}|" .. turnsLeft .. " turns")
+    print("OK:PRODUCING|{
+        item_name
+    }|" .. turnsLeft .. " turns" .. (placed and " (resumed at its placed tile)" or ""))
 else
     -- Check for pillaged districts to give actionable error
     local pillaged = {{}}
@@ -862,3 +865,70 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
                 )
             )
     return options
+
+
+def build_pillage_scan_query() -> str:
+    """InGame: pillaged districts/buildings/tile improvements per city.
+
+    Floods, fires and spy sabotage pillage silently; in the Maya game they
+    sat unrepaired for turns. PILL|cityId|name|districts|buildings|improvements
+    (lists comma-joined; improvements as NAME@x;y). REPAIRING|cityId|item when
+    the city is already rebuilding that item.
+    """
+    return f"""
+local me = Game.GetLocalPlayer()
+for _, c in Players[me]:GetCities():Members() do
+    local dists, bldgs, imps = {{}}, {{}}, {{}}
+    pcall(function()
+        for _, d in c:GetDistricts():Members() do
+            if d:IsPillaged() then
+                local di = GameInfo.Districts[d:GetType()]
+                if di then dists[#dists+1] = di.DistrictType end
+            end
+        end
+    end)
+    pcall(function()
+        local pb = c:GetBuildings()
+        for b in GameInfo.Buildings() do
+            if pb:HasBuilding(b.Index) and pb:IsPillaged(b.Index) then bldgs[#bldgs+1] = b.BuildingType end
+        end
+    end)
+    pcall(function()
+        local cx, cy = c:GetX(), c:GetY()
+        for dy = -3, 3 do for dx = -3, 3 do
+            local plot = Map.GetPlot(cx + dx, cy + dy)
+            if plot and plot:GetOwner() == me and plot:GetImprovementType() >= 0 then
+                local okP, pil = pcall(function() return plot:IsImprovementPillaged() end)
+                if okP and pil then
+                    local ii = GameInfo.Improvements[plot:GetImprovementType()]
+                    local owner = Cities.GetPlotPurchaseCity(plot)
+                    if ii and owner and owner:GetID() == c:GetID() then
+                        imps[#imps+1] = ii.ImprovementType:gsub("IMPROVEMENT_", "") .. "@" .. (cx + dx) .. ";" .. (cy + dy)
+                    end
+                end
+            end
+        end end
+    end)
+    if #dists + #bldgs + #imps > 0 then
+        print("PILL|" .. c:GetID() .. "|" .. Locale.Lookup(c:GetName()) .. "|" .. table.concat(dists, ",") .. "|" .. table.concat(bldgs, ",") .. "|" .. table.concat(imps, ","))
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_pillage_scan(
+    lines: list[str],
+) -> list[tuple[str, list[str], list[str], list[str]]]:
+    """-> [(city_name, districts, buildings, improvements)]"""
+    out = []
+    for line in lines:
+        if line.startswith("PILL|"):
+            p = line.split("|")
+            if len(p) >= 6:
+
+                def _l(s: str) -> list[str]:
+                    return [x for x in s.split(",") if x]
+
+                out.append((p[2], _l(p[3]), _l(p[4]), _l(p[5])))
+    return out

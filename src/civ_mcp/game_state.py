@@ -239,13 +239,21 @@ class GameState:
         # Post-move: read actual position from GameCore (move is async in InGame)
         if result.startswith("MOVING_TO") or result.startswith("CAPTURE_MOVE"):
             try:
-                pos_lines = await self.conn.execute_read(
-                    lq.build_unit_position_query(
-                        unit_index,
-                        move_target_x=target_x,
-                        move_target_y=target_y,
-                    )
+                pos_q = lq.build_unit_position_query(
+                    unit_index, move_target_x=target_x, move_target_y=target_y
                 )
+                pos_lines = await self.conn.execute_read(pos_q)
+                # RequestOperation is async: the unit often hasn't left yet when
+                # we read it back. Re-check briefly before calling it BLOCKED.
+                from_m = re.search(r"\|from:(\d+),(\d+)", result)
+                for delay in (0.3, 0.7, 1.0):
+                    pos = next((l for l in pos_lines if l.startswith("POS|")), "")
+                    if not from_m or "GONE" in pos or not pos:
+                        break
+                    if pos.split("|")[1:3] != [from_m.group(1), from_m.group(2)]:
+                        break
+                    await asyncio.sleep(delay)
+                    pos_lines = await self.conn.execute_read(pos_q)
                 for line in pos_lines:
                     if line.startswith("POS|") and "GONE" not in line:
                         parts = line.split("|")
@@ -1019,17 +1027,17 @@ class GameState:
         request_items: list[dict],
     ) -> str:
         try:
-            _, resp, err = await self._run_deal(
+            sent, resp, err = await self._run_deal(
                 other_player_id, offer_items, request_items, "INSPECT"
             )
             if err:
-                return err
+                return _with_deal_notes(sent, err)
             lines = await self.conn.execute_write(
                 lq.build_deal_accept(other_player_id, resp)
             )
             if any(l.startswith("OK:ACCEPTED") for l in lines):
                 await asyncio.sleep(0.5)  # let the engine enact before we close
-            return _action_result(lines)
+            return _with_deal_notes(sent, _action_result(lines))
         finally:
             await self._end_deal(other_player_id)
 
@@ -1044,7 +1052,7 @@ class GameState:
                 other_player_id, offer_items, request_items, "EQUALIZE"
             )
             if err:
-                return err
+                return _with_deal_notes(lines, err)
             lines.append(f"AI_ACTION|{resp}")
             if resp in ("ADJUSTED", "ACCEPTED", "PROPOSED"):
                 lines += await self.conn.execute_write(
@@ -1054,7 +1062,9 @@ class GameState:
                 lines += ["AI_COUNTER", "REJECTED"]
         finally:
             await self._end_deal(other_player_id)
-        return narrate_test_trade(lq.parse_test_trade_response(lines))
+        return _with_deal_notes(
+            lines, narrate_test_trade(lq.parse_test_trade_response(lines))
+        )
 
     async def propose_peace(self, other_player_id: int) -> str:
         lua = lq.build_propose_peace(other_player_id)
@@ -1087,8 +1097,10 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return lq.parse_policies_response(lines)
 
-    async def set_policies(self, assignments: dict[int, str]) -> str:
-        lua = lq.build_set_policies(assignments)
+    async def set_policies(
+        self, assignments: dict[int, str], pay_gold: bool = False
+    ) -> str:
+        lua = lq.build_set_policies(assignments, pay_gold)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
         if not result.startswith("Error"):
@@ -1122,7 +1134,34 @@ class GameState:
     async def appoint_governor(self, governor_type: str) -> str:
         lua = lq.build_appoint_governor(governor_type)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        result = _action_result(lines)
+        if result.startswith("APPOINT_REQUESTED"):
+            # The operation is async: read back (briefly retrying) whether it took.
+            probe = (
+                "local g = GameInfo.Governors[" + lq.lua_str(governor_type) + "] "
+                "local ok, h = pcall(function() return "
+                "Players[Game.GetLocalPlayer()]:GetGovernors():HasGovernor(g.Hash) end) "
+                "print(ok and (h and 'HAS' or 'NOT') or 'UNKNOWN') "
+                f'print("{lq.SENTINEL}")'
+            )
+            check: list[str] = []
+            for delay in (0.0, 0.3, 0.7):
+                if delay:
+                    await asyncio.sleep(delay)
+                check = await self.conn.execute_write(probe)
+                if "NOT" not in check:
+                    break
+            if "HAS" in check:
+                return result.replace("APPOINT_REQUESTED", "APPOINTED", 1).split(
+                    " — verify", 1
+                )[0]
+            if "NOT" in check:
+                return (
+                    f"Error: NOT_APPOINTED|{governor_type} was not appointed "
+                    "(the game ignored the request — check get_governors for "
+                    "available governors)"
+                )
+        return result
 
     async def assign_governor(self, governor_type: str, city_id: int) -> str:
         lua = lq.build_assign_governor(governor_type, city_id)
@@ -1494,6 +1533,24 @@ class GameState:
     async def spread_religion(self, unit_index: int) -> str:
         lua = lq.build_spread_religion(unit_index)
         lines = await self.conn.execute_write(lua)
+        return _action_result(lines)
+
+    async def unit_ability(
+        self,
+        unit_index: int,
+        ability: str | None,
+        target_x: int | None = None,
+        target_y: int | None = None,
+    ) -> str:
+        """List (no ability) or use a special unit command/operation."""
+        if not ability:
+            lines = await self.conn.execute_write(
+                lq.build_list_unit_abilities(unit_index)
+            )
+            return lq.parse_unit_abilities(lines)
+        lines = await self.conn.execute_write(
+            lq.build_unit_ability(unit_index, ability, target_x, target_y)
+        )
         return _action_result(lines)
 
     # ------------------------------------------------------------------
@@ -1943,6 +2000,14 @@ def _diplo_action_verdict(
             "change — check get_pending_diplomacy / get_diplomacy"
         )
     return f"REJECTED|{act} to player {pid} had no effect (AI reply: {stmt[5:]})"
+
+
+def _with_deal_notes(lines: list[str], text: str) -> str:
+    """Prefix NOTE| lines from the deal builder (e.g. amount clipped)."""
+    notes = [l.split("|", 1)[1] for l in lines if l.startswith("NOTE|")]
+    if not notes:
+        return text
+    return "\n".join(f"Note: {n}" for n in notes) + "\n" + text
 
 
 def _action_result(lines: list[str]) -> str:

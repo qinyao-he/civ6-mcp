@@ -59,12 +59,22 @@ local nm = NotificationManager
 local list = nm.GetList(me)
 local total = 0
 local emitted = 0
+-- Choosing research/civics through Lua does not dismiss the "choose a
+-- tech/civic" notifications, so they linger after the choice is made (a
+-- future civic looked "cleared" every turn). Hide them once satisfied.
+local satisfied = {}
+pcall(function()
+    if Players[me]:GetTechs():GetResearchingTech() >= 0 then satisfied.NOTIFICATION_CHOOSE_TECH = true end
+end)
+pcall(function()
+    if Players[me]:GetCulture():GetProgressingCivic() >= 0 then satisfied.NOTIFICATION_CHOOSE_CIVIC = true end
+end)
 if list then
     total = #list
     for _, nID in ipairs(list) do
         pcall(function()
             local entry = nm.Find(me, nID)
-            if entry and not entry:IsDismissed() then
+            if entry and not entry:IsDismissed() and not satisfied[entry:GetTypeName() or ""] then
                 local typeName = entry:GetTypeName() or "UNKNOWN"
                 local msg = (entry:GetMessage() or ""):gsub("|", "/")
                 if typeName:find("WONDER") then
