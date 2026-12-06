@@ -485,6 +485,8 @@ class CitySnapshot:
     turns_to_grow: int = 0
     loyalty: float = 100.0
     loyalty_per_turn: float = 0.0
+    # Completed buildings (BUILDING_ prefix stripped); None = not captured
+    buildings: frozenset[str] | None = None
 
 
 @dataclass

@@ -365,3 +365,42 @@ def test_war_dismissal_without_advance_does_not_double_send(monkeypatch, slept):
     second = asyncio.run(et.execute_end_turn(gs))
     print(first.splitlines()[0], "|", second.splitlines()[0], "| sent:", game.sent)
     assert second.startswith("Turn 58 -> 59") and game.sent == 1
+
+
+def _city(building: str, have: set[str] | None):
+    return lq.CitySnapshot(
+        1,
+        "Wak Kab'nal",
+        7,
+        building,
+        buildings=None if have is None else frozenset(have),
+    )
+
+
+def test_wonder_lost_to_a_rival_is_not_reported_as_built():
+    # Maya T52/T77: Russia completed Stonehenge / the Great Library first; the
+    # wonder dropped out of our queue and end_turn said "finished building".
+    before = _snap(52, cities={1: _city("BUILDING_STONEHENGE", {"MONUMENT"})})
+    after = _snap(53, cities={1: _city("DISTRICT_HOLY_SITE", {"MONUMENT"})})
+    msgs = [e.message for e in GameState._diff_snapshots(before, after)]
+    print(msgs)
+    assert not any("finished building BUILDING_STONEHENGE" in m for m in msgs)
+    assert any(
+        "did NOT complete BUILDING_STONEHENGE" in m and "another civ" in m for m in msgs
+    )
+
+
+def test_completed_wonder_is_still_reported_as_built():
+    before = _snap(78, cities={1: _city("BUILDING_ETEMENANKI", {"MONUMENT"})})
+    after = _snap(
+        79, cities={1: _city("BUILDING_GREAT_BATH", {"MONUMENT", "ETEMENANKI"})}
+    )
+    msgs = [e.message for e in GameState._diff_snapshots(before, after)]
+    assert any("finished building BUILDING_ETEMENANKI" in m for m in msgs)
+
+
+def test_snapshot_without_building_data_keeps_old_behaviour():
+    before = _snap(10, cities={1: _city("BUILDING_MONUMENT", None)})
+    after = _snap(11, cities={1: _city("UNIT_SETTLER", None)})
+    msgs = [e.message for e in GameState._diff_snapshots(before, after)]
+    assert any("finished building BUILDING_MONUMENT" in m for m in msgs)

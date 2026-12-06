@@ -1647,6 +1647,7 @@ class GameState:
                     turns_to_grow=c.turns_to_grow,
                     loyalty=c.loyalty,
                     loyalty_per_turn=c.loyalty_per_turn,
+                    buildings=frozenset(c.buildings),
                 )
                 for c in cities
             },
@@ -1747,19 +1748,39 @@ class GameState:
                         now = "nothing"
                     elif now == "CORRUPTED_QUEUE":
                         now = "nothing (queue invalidated — set new production)"
+                    item = cb.currently_building
                     # A unit item only "finished" if such a unit appeared; else
                     # the queue was swapped (e.g. Slinger -> Archer on Archery).
-                    finished = not cb.currently_building.startswith("UNIT_") or any(
-                        u.unit_type == cb.currently_building
+                    finished = not item.startswith("UNIT_") or any(
+                        u.unit_type == item
                         for uid, u in after.units.items()
                         if uid not in before.units
                     )
+                    # A building only "finished" if the city now has it. A
+                    # wonder another civ completed first also drops out of the
+                    # queue (Maya T52 Stonehenge, T77 Great Library were both
+                    # reported as built).
+                    if item.startswith("BUILDING_") and ca.buildings is not None:
+                        if item.removeprefix("BUILDING_") not in ca.buildings:
+                            events.append(
+                                lq.TurnEvent(
+                                    priority=2,
+                                    category="city",
+                                    message=(
+                                        f"{ca.name} did NOT complete {item} (the city "
+                                        "does not have it) — if it is a wonder, another "
+                                        "civ finished it first and the production carried "
+                                        f"over. Now: {now}."
+                                    ),
+                                )
+                            )
+                            continue
                     verb = "finished building" if finished else "stopped building"
                     events.append(
                         lq.TurnEvent(
                             priority=2 if finished else 3,
                             category="city",
-                            message=f"{ca.name} {verb} {cb.currently_building}. Now: {now}.",
+                            message=f"{ca.name} {verb} {item}. Now: {now}.",
                         )
                     )
 
